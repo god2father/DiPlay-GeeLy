@@ -61,6 +61,35 @@ class AudioFocusPermanentLossTest {
     }
 
     @Test
+    fun headrestGuidanceLeavesFocusWithMusicAndYieldsToCallsAndSiri() {
+        val coordinator = AudioFocusCoordinator(app, true, unifiedMediaOutput = true, headrestNavigation = true)
+        try {
+            coordinator.acquire(musicTrack(), AudioChannel.MEDIA, musicAttributes())
+            val mediaFocus = shadowOf(manager).lastAudioFocusRequest
+            requireNotNull(mediaFocus)
+            coordinator.acquire(musicTrack(), AudioChannel.NAVIGATION, navigationRouteAttributes(0))
+            assertTrue(mediaFocus === shadowOf(manager).lastAudioFocusRequest)
+            assertFalse(coordinator.priorityVoiceActive())
+            val voice = musicTrack()
+            coordinator.acquire(voice, AudioChannel.PHONE, musicAttributes())
+            assertFalse(coordinator.priorityVoiceActive())
+            coordinator.onSpeechPlayback(voice, 100L)
+            assertTrue(coordinator.priorityVoiceActive())
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(2))
+            assertFalse(coordinator.priorityVoiceActive())
+            coordinator.setMicrophones(phone = false, assistant = true)
+            assertTrue(coordinator.priorityVoiceActive())
+            coordinator.setMicrophones(phone = false, assistant = false)
+            coordinator.setExternalCall(true)
+            assertTrue(coordinator.priorityVoiceActive())
+            coordinator.setExternalCall(false)
+            assertFalse(coordinator.priorityVoiceActive())
+        } finally {
+            coordinator.close()
+        }
+    }
+
+    @Test
     fun unifiedMediaOutputFiresPermanentLossCallbackOnlyOnPermanentLoss() {
         var permanentLossCount = 0
         val ownershipHistory = mutableListOf<Boolean>()

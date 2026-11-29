@@ -22,6 +22,7 @@ internal class AudioFocusCoordinator(
     private val onOwnershipChanged: (Boolean) -> Unit = {},
     private val onPermanentFocusLoss: () -> Unit = {},
     private val duckMusicOnTransientDuck: Boolean = true,
+    internal val headrestNavigation: Boolean = false,
 ) : Closeable {
     private data class Entry(val channel: AudioChannel, val attributes: AudioAttributes, var appliedVolume: Float = 1f) {
         val music = channel == AudioChannel.MEDIA && attributes.contentType != AudioAttributes.CONTENT_TYPE_SPEECH
@@ -102,7 +103,7 @@ internal class AudioFocusCoordinator(
 
     @Synchronized fun acquire(track: AudioTrack, channel: AudioChannel, attributes: AudioAttributes) {
         if (closed) return
-        if (!vehicleRouting && channel == AudioChannel.NAVIGATION) return
+        if ((headrestNavigation || !vehicleRouting) && channel == AudioChannel.NAVIGATION) return
         active[track] = Entry(channel, attributes)
         if (active.getValue(track).music) mediaAttributes = attributes
         refreshRequest()
@@ -149,8 +150,18 @@ internal class AudioFocusCoordinator(
         if (playing && wasPlaying != true && !focusHeld && requestedChannel == AudioChannel.MEDIA) requestCurrentFocus()
     }
 
+    @Synchronized fun priorityVoiceActive(): Boolean {
+        if (externalCall || captures.isNotEmpty()) return true
+        val now = SystemClock.elapsedRealtime()
+        return speechDeadlines.any { (track, deadline) ->
+            val channel = active[track]?.channel
+            deadline > now && (channel == AudioChannel.PHONE || channel == AudioChannel.ASSISTANT ||
+                channel == AudioChannel.RINGTONE)
+        }
+    }
+
     @Synchronized fun setMicrophones(phone: Boolean, assistant: Boolean) {
-        if (closed || !enabled) return
+        if (closed || !enabled && !headrestNavigation) return
         captures.clear()
         if (phone) addCapture(AudioChannel.PHONE, AudioAttributes.USAGE_VOICE_COMMUNICATION)
         if (assistant) addCapture(AudioChannel.ASSISTANT,

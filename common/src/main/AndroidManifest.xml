@@ -44,6 +44,7 @@
         </intent>
     </queries>
     <application>
+        <uses-library android:name="android.car" android:required="false" />
         <!-- tianwen | Generic instrument map viewport settings. -->
         <activity android:name="com.shilapi.xcertplay.VehicleMapProjectionActivity" android:exported="false"
             android:resizeableActivity="true" android:theme="@style/Theme.Xcertplay" />

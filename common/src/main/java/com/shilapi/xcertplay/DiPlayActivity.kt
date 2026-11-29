@@ -2324,6 +2324,29 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                     com.shilapi.xcertplay.hud.Kx11DimMenuController.settingChanged(this, enabled)
                     render()
                 }
+                val themedClusterEnabled = Kx11ClusterThemeSettings.isEnabled(this)
+                reconnectingToggle(
+                    card,
+                    getString(R.string.kx11_themed_cluster_title),
+                    getString(R.string.kx11_themed_cluster_description),
+                    themedClusterEnabled,
+                ) { enabled ->
+                    Kx11ClusterThemeSettings.setEnabled(this, enabled)
+                    render()
+                }
+                if (themedClusterEnabled) {
+                    val themes = Kx11ClusterTheme.entries
+                    val current = Kx11ClusterThemeSettings.selectedTheme(this)
+                    choice(
+                        card,
+                        getString(R.string.kx11_themed_cluster_style_title),
+                        themes.map { getString(it.titleRes) },
+                        themes.indexOf(current).coerceAtLeast(0),
+                        reconnects = false,
+                    ) { index ->
+                        Kx11ClusterThemeSettings.setSelectedTheme(this, themes[index])
+                    }
+                }
             }
             toggle(
                 card,

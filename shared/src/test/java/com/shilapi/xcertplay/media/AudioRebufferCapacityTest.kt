@@ -50,6 +50,44 @@ class AudioRebufferCapacityTest {
         }
     }
 
+    @Test @Config(sdk = [30])
+    fun headrestLongLivedStreamPausesAfterDrainAndResumesOnlyForNewPcm() {
+        val coordinator = AudioFocusCoordinator(null, false, headrestNavigation = true)
+        val renderer = audioRendererFixture(AudioFormat(AudioCodecKind.LPCM, 48_000, 2, 96, "guidance"), 100,
+            coordinator = coordinator)
+        val track = AudioTrack.Builder().setAudioAttributes(navigationRouteAttributes(0))
+            .setAudioFormat(android.media.AudioFormat.Builder().setSampleRate(48_000)
+                .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(android.media.AudioFormat.CHANNEL_OUT_STEREO).build())
+            .setBufferSizeInBytes(4096).build()
+        val type = renderer.javaClass
+        fun set(name: String, value: Any) = type.getDeclaredField(name).apply { isAccessible = true }.set(renderer, value)
+        val maintain = type.getDeclaredMethod("maintainPlaybackBuffer").apply { isAccessible = true }
+        val write = type.getDeclaredMethod("writePcm", ByteArray::class.java, Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType).apply { isAccessible = true }
+        try {
+            CapacityTrack.capacity = 4096
+            CapacityTrack.queued = 0
+            CapacityTrack.playing = true
+            set("track", track)
+            set("mappedChannel", AudioChannel.NAVIGATION)
+            set("playbackStarted", true)
+            set("startThresholdBytes", 1024)
+            set("lastPcmWriteNs", System.nanoTime() - 2_000_000_000L)
+            maintain.invoke(renderer)
+            assertFalse(CapacityTrack.playing)
+            coordinator.setMicrophones(phone = false, assistant = true)
+            write.invoke(renderer, ByteArray(1024), 0, 1024)
+            assertEquals(0, CapacityTrack.queued)
+            coordinator.setMicrophones(phone = false, assistant = false)
+            write.invoke(renderer, ByteArray(1024), 0, 1024)
+            assertTrue(CapacityTrack.playing)
+        } finally {
+            track.release()
+            coordinator.close()
+        }
+    }
+
     @Implements(AudioTrack::class)
     class CapacityTrack {
         @Implementation fun getPlaybackHeadPosition() = 0

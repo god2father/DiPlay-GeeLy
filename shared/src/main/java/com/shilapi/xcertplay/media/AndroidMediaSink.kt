@@ -108,6 +108,7 @@ class AndroidMediaSink(
      * priority and muting background music to 0f. Calls, ringtones, and Siri remain untouched.
      */
     private val ignoreNavigationDuck: Boolean = false,
+    headrestNavigation: Boolean = false,
 ) : MediaSink {
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
@@ -137,11 +138,12 @@ class AndroidMediaSink(
         onOwnershipChanged = { owned -> ownsAudio = owned; audioOwnershipListener?.invoke(owned) },
         onPermanentFocusLoss = { permanentFocusLossListener?.invoke() },
         duckMusicOnTransientDuck = duckMusicOnTransientDuck,
+        headrestNavigation = headrestNavigation,
     )
 
     private val navigationPromptFocus = NavigationPromptFocus(
         appContext,
-        promptFocusEnabled = navigationPromptAudioFocus,
+        promptFocusEnabled = navigationPromptAudioFocus && !headrestNavigation,
         audioFocusEnabled = audioFocusEnabled,
         attributes = { navigationRouteAttributes(navigationChannel) },
         report = onAudioDiagnostic,
@@ -1948,7 +1950,7 @@ private class AudioRenderer(
     private var statsWindowStartNs = 0L
     private var statsLastUnderruns = 0
     private var bytesPerSecond = 0
-    private val bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
+    private var bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
     private var underrunsAtPlaybackStart = 0
     private var headAtPlaybackStart = 0
     private var droppedAtLastTrim = 0
@@ -2377,6 +2379,7 @@ private class AudioRenderer(
             AudioChannel.NAVIGATION -> "GUIDANCE"
             AudioChannel.RINGTONE -> "RING"
         }
+        if (channel == AudioChannel.NAVIGATION && audioFocusCoordinator.headrestNavigation) return standardUsageFor(channel)
         return factoryAudio?.audioUsage(kind, standardUsageFor(channel)) ?: standardUsageFor(channel)
     }
 
@@ -2595,6 +2598,7 @@ private class AudioRenderer(
 
     private fun writePcm(data: ByteArray, offset: Int = 0, length: Int = data.size) {
         val track = track ?: return
+        if (headrestTrack && audioFocusCoordinator.priorityVoiceActive()) return
         // carlito | Navigation remains an overlay; short compatibility/voice audio interrupts music.
         val compatibilityInterrupts = format.audioType.equals("compatibility", true) && !ignoreNavigationDuck
         if (length > 0 && (compatibilityInterrupts ||
@@ -2743,8 +2747,31 @@ private class AudioRenderer(
         return frameNs
     }
 
+    private val headrestTrack: Boolean
+        get() = mappedChannel == AudioChannel.NAVIGATION && audioFocusCoordinator.headrestNavigation
+
     private fun maintainPlaybackBuffer() {
         val track = track ?: return
+        if (headrestTrack) {
+            if (audioFocusCoordinator.priorityVoiceActive()) {
+                if (playbackStarted || prebufferBytes > 0) {
+                    track.pause()
+                    track.flush()
+                    bufferProgress = AudioBufferProgress(frameBytes)
+                    playbackStarted = false
+                    prebufferBytes = 0
+                }
+                return
+            }
+            // Android Automotive selects the volume group from active playback usages.
+            // A negotiated track may outlive the spoken prompt; pause it once its PCM has drained.
+            if (playbackStarted && queue.isEmpty() && bufferProgress.queuedBytes(track.playbackHeadPosition) == 0L &&
+                System.nanoTime() - lastPcmWriteNs >= BUFFER_TAIL_WAIT_NS) {
+                track.pause()
+                playbackStarted = false
+                prebufferBytes = 0
+            }
+        }
         if (bufferProgress.shouldRebuffer(mappedChannel == AudioChannel.MEDIA, playbackStarted,
                 track.underrunCount > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition,
                 startThresholdBytes / 2L)) {

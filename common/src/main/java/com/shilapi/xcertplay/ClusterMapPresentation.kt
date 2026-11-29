@@ -42,12 +42,17 @@ internal class ClusterMapPresentation(
     context: Context,
     display: Display,
     private val theme: DiLink51ClusterLayout.Theme = DiLink51ClusterLayout.theme(context),
+    val kx11Themed: Boolean = false,
     private val onSurface: (Surface?) -> Unit,
 ) : Presentation(context, display) {
     // The placeholder until the map arrives: a small spinner.
     private var waitingLabel: View? = null
     private var turnCardView: ClusterTurnCardView? = null
     private var videoView: View? = null
+    private var kx11ThemedView: Kx11ThemedClusterView? = null
+    val dimWindowToken = Any()
+    private var kx11MapHasFrame = false
+    private var kx11NaviActive = false
     private var streamActive = false
     var outputSurface: Surface? = null
         private set
@@ -68,6 +73,10 @@ internal class ClusterMapPresentation(
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (kx11Themed) {
+            createKx11ThemedContent()
+            return
+        }
         val size = sizeOf(display)
         val adaptive = DiLink51ClusterLayout.supported()
         val plan = if (adaptive) DiLink51ClusterLayout.plan(size.x, size.y, theme) else null
@@ -164,6 +173,87 @@ internal class ClusterMapPresentation(
         setContentView(root)
     }
 
+    private fun createKx11ThemedContent() {
+        // Keep *every* app pixel, including video and dialog decor, out of the factory status bands.
+        val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
+        val canvasHeight = safe.bottom - safe.top
+        val canvasWidth = minOf(safe.right - safe.left, canvasHeight * Kx11ClusterDisplay.STREAM_WIDTH / Kx11ClusterDisplay.STREAM_HEIGHT)
+        window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setGravity(Gravity.TOP or Gravity.LEFT)
+            attributes = attributes.apply {
+                x = safe.left + (safe.right - safe.left - canvasWidth) / 2
+                y = safe.top
+                width = canvasWidth
+                height = canvasHeight
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+        }
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val view = Kx11ThemedClusterView(context)
+        val stageLeft = kotlin.math.floor(Kx11ThemedClusterView.STAGE_LEFT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
+        val stageTop = kotlin.math.floor(Kx11ThemedClusterView.STAGE_TOP * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
+        val stageRight = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_RIGHT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
+        val stageBottom = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_BOTTOM * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
+        val mapWidth = (stageRight - stageLeft).coerceAtLeast(1)
+        val mapHeight = (stageBottom - stageTop).coerceAtLeast(1)
+        val texture = TextureView(context)
+        fun applyCenterCrop(viewW: Int, viewH: Int) {
+            if (viewW <= 0 || viewH <= 0) return
+            val (sx, sy) = kx11CenterCropScale(viewW, viewH)
+            texture.setTransform(Matrix().apply {
+                setScale(sx, sy, viewW / 2f, viewH / 2f)
+            })
+        }
+        texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(buffer: SurfaceTexture, w: Int, h: Int) {
+                buffer.setDefaultBufferSize(Kx11ClusterDisplay.STREAM_WIDTH, Kx11ClusterDisplay.STREAM_HEIGHT)
+                applyCenterCrop(w, h)
+                kx11MapHasFrame = false
+                outputSurface = Surface(buffer).also(onSurface)
+            }
+            override fun onSurfaceTextureSizeChanged(buffer: SurfaceTexture, w: Int, h: Int) {
+                applyCenterCrop(w, h)
+            }
+            override fun onSurfaceTextureUpdated(buffer: SurfaceTexture) {
+                if (kx11NaviActive && streamActive && !kx11MapHasFrame) {
+                    kx11MapHasFrame = true
+                    updateKx11Map()
+                }
+            }
+            override fun onSurfaceTextureDestroyed(buffer: SurfaceTexture): Boolean {
+                kx11MapHasFrame = false
+                updateKx11Map()
+                onSurface(null)
+                outputSurface?.release()
+                outputSurface = null
+                return true
+            }
+        }
+        val mapParams = FrameLayout.LayoutParams(mapWidth, mapHeight, Gravity.TOP or Gravity.LEFT).apply {
+            leftMargin = stageLeft
+            topMargin = stageTop
+        }
+        root.addView(texture, mapParams)
+        kx11ThemedView = view
+        root.addView(view, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+    }
+
+    fun setKx11NavigationActive(active: Boolean) {
+        if (kx11NaviActive == active) return
+        kx11MapHasFrame = false
+        kx11NaviActive = active
+        updateKx11Map()
+    }
+
+    private fun updateKx11Map() {
+        kx11ThemedView?.setMapActive(kx11NaviActive && streamActive && kx11MapHasFrame)
+    }
+
     override fun onStart() {
         super.onStart()
         // On the Geely head unit the cluster keeps its factory layer over Android's display 2
@@ -200,6 +290,11 @@ internal class ClusterMapPresentation(
         if (streamActive == active) return
         // Update before cancelling: a cancelled fade must not hide the newly restored label.
         streamActive = active
+        if (kx11Themed) {
+            if (!active) kx11MapHasFrame = false
+            updateKx11Map()
+            return
+        }
         val video = videoView
         val label = waitingLabel
         video?.animate()?.cancel()
@@ -306,6 +401,23 @@ internal class ClusterMapPresentation(
         fun sizeOf(display: Display): Point = Point().also {
             @Suppress("DEPRECATION")
             display.getRealSize(it)
+        }
+
+        /** Center-crop scale factors mapping a 1920x720 cluster map stream into the center stage without distortion. */
+        fun kx11CenterCropScale(
+            viewWidth: Int,
+            viewHeight: Int,
+            streamWidth: Int = Kx11ClusterDisplay.STREAM_WIDTH,
+            streamHeight: Int = Kx11ClusterDisplay.STREAM_HEIGHT,
+        ): Pair<Float, Float> {
+            if (viewWidth <= 0 || viewHeight <= 0 || streamWidth <= 0 || streamHeight <= 0) return 1f to 1f
+            val streamAspect = streamWidth.toFloat() / streamHeight.toFloat()
+            val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+            return if (streamAspect > viewAspect) {
+                (streamAspect / viewAspect) to 1f
+            } else {
+                1f to (viewAspect / streamAspect)
+            }
         }
     }
 }

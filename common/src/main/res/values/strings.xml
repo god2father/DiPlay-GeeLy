@@ -1068,6 +1068,13 @@
     <string name="kx11_no_duck_music_description">Prevent CarPlay alert prompts and transient duck focus events from lowering music volume. Also disable audio ducking in the phone navigation app and car sound settings if needed. Applies at reconnect.</string>
     <string name="kx11_cluster_full_navi_title">Cluster full-navi layout sync (KX11 experimental)</string>
     <string name="kx11_cluster_full_navi_description">Switches the OEM cluster to full navigation layout once when CarPlay guidance starts (leaving top speed, bottom bar, and left-stalk fuel/TPMS switching untouched) and keeps/restores the stock 3-zone cluster when not navigating. Off by default.</string>
+    <string name="kx11_themed_cluster_title">Custom themed cluster gauges (experimental)</string>
+    <string name="kx11_themed_cluster_description">Show gauges while CarPlay is connected. The center shows the map during guidance and album art while listening to music. Unavailable readings appear as a dash. Enabling this option reconnects an active session.</string>
+    <string name="kx11_themed_cluster_style_title">Cluster gauge theme</string>
+    <string name="kx11_theme_singer_heritage">Singer 911 Heritage (Black &amp; Vintage Green)</string>
+    <string name="kx11_theme_porsche_911">Porsche 911 Classic Pods (Racing Yellow)</string>
+    <string name="kx11_theme_rolls_royce">Rolls-Royce Power Reserve</string>
+    <string name="kx11_theme_saab_night_panel">Saab 9-5 Night Panel (Auto-Wake &gt;4500 RPM)</string>
     <string name="kx11_wake_guard_channel">Startup wake guard</string>
     <string name="kx11_wake_guard_running">Ready to auto-start CarPlay after sleep wake-up</string>
 </resources>

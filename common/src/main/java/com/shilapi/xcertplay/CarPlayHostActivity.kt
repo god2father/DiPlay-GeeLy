@@ -502,7 +502,8 @@ open class CarPlayHostActivity : ComponentActivity() {
     private val releaseIdleCluster = Runnable {
         if (SCREEN_TYPE_ALT in activeScreenStreamTypes || isDestroyed || clusterReleasedWhileIdle) return@Runnable
         // DiLink 5.1 keeps its own cluster layers; nothing there has shown this problem.
-        if (DiLink51ClusterLayout.supported() || !AirPlayPersistence.loadClusterMapEnabled(this)) return@Runnable
+        if (DiLink51ClusterLayout.supported() || !AirPlayPersistence.loadClusterMapEnabled(this) ||
+            Kx11ClusterThemeSettings.isEnabled(this) && clusterOutputReady()) return@Runnable
         clusterReleasedWhileIdle = true
         appendLog("Cluster map: no CarPlay map for ${CLUSTER_IDLE_RELEASE_MILLIS / 1000} s; handing the cluster back to the car")
         dismissClusterPresentation()
@@ -902,6 +903,11 @@ open class CarPlayHostActivity : ComponentActivity() {
         }
         if (Kx11ClusterDisplay.supported()) {
             com.shilapi.xcertplay.hud.Kx11DimNaviBridge.setClusterNaviActiveListener(kx11ClusterNaviListener)
+            stopKx11ThemeObserve = Kx11ClusterThemeSettings.observe {
+                runOnUiThread {
+                    if (!isDestroyed && !shuttingDown.get()) ensureClusterPresentation()
+                }
+            }
         }
         window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         getSystemService(android.hardware.display.DisplayManager::class.java)
@@ -1356,7 +1362,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         val previous = detectedCluster
         if (state != previous) appendLog("Cluster map: detected theme=${state.theme} mapVisible=${state.mapVisible} smallWindow=${state.smallWindow}")
         detectedCluster = state
-        if (!AirPlayPersistence.loadClusterMapEnabled(this)) { dismissClusterPresentation(); return }
+        if (!clusterMapRequested()) { dismissClusterPresentation(); return }
         ensureClusterPresentation()
         if (AirPlayPersistence.loadClusterSmallWindowMode(this) == CLUSTER_SMALL_WINDOW_AUTO &&
             adbNaviMode == null &&
@@ -1383,37 +1389,46 @@ open class CarPlayHostActivity : ComponentActivity() {
         else -> false
     }
 
-    private fun clusterOutputReady(): Boolean = activeAirPlaySession?.hasRenderedMainFrame == true &&
-        !isDestroyed && !handshakeResetInProgress && !shuttingDown.get()
+    private fun clusterMapRequested() = AirPlayPersistence.loadClusterMapEnabled(this) || Kx11ClusterThemeSettings.isEnabled(this)
+
+    private fun clusterOutputReady(): Boolean {
+        val session = activeAirPlaySession ?: return false
+        if (Kx11ClusterDisplay.supported() && controller?.activeAirPlaySession() !== session) return false
+        return session.hasRenderedMainFrame && !isDestroyed && !handshakeResetInProgress && !shuttingDown.get()
+    }
 
     private fun ensureClusterPresentation() {
+        if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this)) return
         if (VehicleMapSettings.enabled(this) || VehicleMapProjection.owns(controller)) {
             dismissClusterPresentation()
             return
         }
-        if (!AirPlayPersistence.loadClusterMapEnabled(this)) {
+        val kx11Themed = Kx11ClusterThemeSettings.isEnabled(this)
+        if (!AirPlayPersistence.loadClusterMapEnabled(this) && !kx11Themed) {
             clusterLaunchGate.reset()
             dismissClusterPresentation()
             return
         }
-        // On 2025 KX11_A2, keep the factory 3-zone cluster (speed + ADAS car + native CarPlay
-        // music card) intact while not navigating, and mount/dismiss the Display 4 Presentation
-        // on guidance transitions instead of relying on window alpha over SurfaceView.
-        if (Kx11ClusterDisplay.supported() && !com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isNaviActive()) {
+        // On 2025 KX11_A2, keep the factory 3-zone cluster intact while not navigating unless the
+        // driver explicitly enabled always-on custom themed gauges while CarPlay is connected.
+        val kx11NaviActive = com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isNaviActive()
+        if (Kx11ClusterDisplay.supported() && !kx11Themed && !kx11NaviActive) {
             clusterLaunchGate.reset()
             dismissClusterPresentation()
             return
         }
         // 仪表流参数已在握手前准备；实际窗口和 ADB 投屏等中控首帧后再启动。
         if (!clusterOutputReady()) {
+            if (clusterPresentation?.kx11Themed == true) dismissClusterPresentation()
             clusterLaunchGate.reset()
             mainHandler.removeCallbacks(clusterLaunchTick)
             return
         }
+        if (kx11Themed) clusterReleasedWhileIdle = false
         // Handed back after CarPlay left; the next cluster stream takes the cluster again.
         if (clusterReleasedWhileIdle) return
         clusterSurface?.let { sink?.setSurface(SCREEN_TYPE_ALT, it) }
-        if (AdbClusterRouter.enabled(this)) {
+        if (!kx11Themed && AdbClusterRouter.enabled(this)) {
             ClusterActivityOutput.bind(this, taskId) { onClusterSurface(it) }
             ClusterActivityOutput.setStreamActive(SCREEN_TYPE_ALT in activeScreenStreamTypes)
             applyClusterTurnOverlay()
@@ -1429,15 +1444,28 @@ open class CarPlayHostActivity : ComponentActivity() {
             ensureDiLink51ClusterPresentation(theme)
             return
         }
-        if (clusterPresentation != null) return
+        clusterPresentation?.let { existing ->
+            if (existing.kx11Themed == kx11Themed) {
+                existing.setKx11NavigationActive(kx11NaviActive)
+                return
+            }
+            dismissClusterPresentation()
+        }
         val display = ClusterMapPresentation.findDisplay(this, theme) ?: run {
             appendLog("Cluster map: no cluster projection display among ${ClusterMapPresentation.describeDisplays(this)}")
             return
         }
-        val presentation = ClusterMapPresentation(this, display, theme) { surface -> runOnUiThread { onClusterSurface(surface) } }
+        lateinit var presentation: ClusterMapPresentation
+        presentation = ClusterMapPresentation(this, display, theme, kx11Themed) { surface ->
+            runOnUiThread { if (clusterPresentation === presentation) onClusterSurface(surface) }
+        }
         // The system dismisses a presentation when its display goes away; allow a new one on resume.
         presentation.setOnDismissListener {
             if (clusterPresentation === presentation) {
+                if (presentation.kx11Themed) {
+                    dismissClusterPresentation()
+                    return@setOnDismissListener
+                }
                 clusterPresentation = null
                 com.shilapi.xcertplay.hud.BydNavigationOutputs.setClusterMapShown(false)
                 updateClusterMapShown()
@@ -1446,12 +1474,21 @@ open class CarPlayHostActivity : ComponentActivity() {
         try {
             presentation.show()
             clusterPresentation = presentation
+            presentation.outputSurface?.let(::onClusterSurface)
             updateClusterMapShown()
             presentation.setStreamActive(SCREEN_TYPE_ALT in activeScreenStreamTypes)
+            if (kx11Themed) {
+                presentation.setKx11NavigationActive(kx11NaviActive)
+                com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowShown(this, presentation.dimWindowToken)
+            }
             applyClusterTurnOverlay()
             Log.i(ClusterMapPresentation.TAG, "cluster presentation shown display=${display.displayId} name=${display.name}")
             appendLog("Cluster map: presentation shown display=${display.displayId} name=${display.name}")
         } catch (error: RuntimeException) {
+            if (kx11Themed) {
+                runCatching { presentation.dismiss() }
+                dismissClusterPresentation()
+            }
             Log.w(ClusterMapPresentation.TAG, "cluster presentation failed", error)
             appendLog("Cluster map: presentation failed ${error.javaClass.simpleName}: ${error.message}")
         }
@@ -1562,6 +1599,18 @@ open class CarPlayHostActivity : ComponentActivity() {
             presentation.setTurnCardGuidance(if (overlay) clusterTurnGuidance else null)
         }
     }
+    private fun endKx11ClusterSession() {
+        if (!Kx11ClusterDisplay.supported()) return
+        activeAirPlaySession = null
+        mainHandler.removeCallbacks(releaseIdleCluster)
+        clusterReleasedWhileIdle = false
+        if (CarPlayBackgroundSession.isOwner(this)) {
+            com.shilapi.xcertplay.hud.Kx11DimMenuController.onNaviActiveChanged(this, false)
+            com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clear()
+        }
+        dismissClusterPresentation()
+    }
+
     private fun dismissClusterPresentation() {
         ClusterActivityOutput.stop(this)
         val presentations = (clusterLayers.values + listOfNotNull(clusterPresentation)).distinct()
@@ -1569,7 +1618,11 @@ open class CarPlayHostActivity : ComponentActivity() {
         clusterPresentation = null
         clusterSurface?.let { sink?.clearSurface(SCREEN_TYPE_ALT, it) }
         clusterSurface = null
-        presentations.forEach { runCatching { it.dismiss() } }
+        presentations.forEach {
+            runCatching { it.dismiss() }
+            if (it.kx11Themed) com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowDismissed(this, it.dimWindowToken)
+        }
+        if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this)) return
         com.shilapi.xcertplay.hud.BydNavigationOutputs.setClusterMapShown(false)
         controller?.setDashboardMapOutputVisible(false)
     }
@@ -1601,7 +1654,7 @@ open class CarPlayHostActivity : ComponentActivity() {
     // finish after the session has already asked for the virtual fallback stream.
     private val clusterDisplayListener = object : android.hardware.display.DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
-            if (isDestroyed || !AirPlayPersistence.loadClusterMapEnabled(this@CarPlayHostActivity)) return
+            if (isDestroyed || !clusterMapRequested()) return
             val display = ClusterMapPresentation.findDisplay(this@CarPlayHostActivity, effectiveClusterTheme())
             if (display?.displayId != displayId) return
             appendLog("Cluster map: display ${display.name} appeared")
@@ -1650,9 +1703,9 @@ open class CarPlayHostActivity : ComponentActivity() {
             MapMirrors.streamAspect = config.widthPixels.toDouble() / config.heightPixels
             return config
         }
-        if (!AirPlayPersistence.loadClusterMapEnabled(this)) return null
+        if (!clusterMapRequested()) return null
         // 已选择的 ADB 路由使用固定尺寸，无需启动仪表 Activity 才能准备流参数。
-        if (AdbClusterRouter.enabled(this)) {
+        if (!Kx11ClusterThemeSettings.isEnabled(this) && AdbClusterRouter.enabled(this)) {
             adbClusterConfigured = true
             clusterStreamOnDisplay = true
             return DiLink4ClusterDisplay.streamConfig(AirPlayPersistence.loadClusterContent(this),
@@ -2053,6 +2106,8 @@ open class CarPlayHostActivity : ComponentActivity() {
         CarPlayScreen.destroyed(this)
         if (Kx11ClusterDisplay.supported()) {
             com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clearClusterNaviActiveListener(kx11ClusterNaviListener)
+            stopKx11ThemeObserve?.invoke()
+            stopKx11ThemeObserve = null
         }
         runCatching { unregisterReceiver(bluetoothOnReceiver) }
         mainHandler.removeCallbacks(hideTemporarySystemBars)
@@ -5452,6 +5507,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             mtkDecoderTuningEnabled = AirPlayPersistence.loadMtkDecoderTuning(this),
             navigationPromptAudioFocus = AirPlayPersistence.loadNavigationPromptAudioFocus(this) &&
                 !com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
+            headrestNavigation = Kx11ClusterDisplay.supported() && Kx11HeadrestAudioRoute.isEnabled(this),
             duckMusicOnTransientDuck = !com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
             ignoreNavigationDuck = com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
         )
@@ -5481,6 +5537,7 @@ open class CarPlayHostActivity : ComponentActivity() {
 
             override fun onSessionActive(session: AirPlaySession) {
                 runOnUiThread {
+                    if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return@runOnUiThread
                     if (controllerGeneration != restartGeneration) {
                         return@runOnUiThread
                     }
@@ -5532,6 +5589,7 @@ open class CarPlayHostActivity : ComponentActivity() {
 
             override fun onSessionEnded(session: AirPlaySession) {
                 runOnUiThread {
+                    if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return@runOnUiThread
                     val active = activeAirPlaySession
                     if (active != null && active !== session) {
                         // 探针或非活动握手结束时，保留当前播放会话。
@@ -5541,6 +5599,7 @@ open class CarPlayHostActivity : ComponentActivity() {
                     if (controllerGeneration != restartGeneration || startupRetryStopped) return@runOnUiThread
                     startupRetryBudget.disconnected()
                     activeAirPlaySession = null
+                    endKx11ClusterSession()
                     clusterSurface?.let { sink?.clearSurface(SCREEN_TYPE_ALT, it) }
                     clearIphoneCornerMask()
                     CarPlayBackgroundSession.active = false
@@ -5560,7 +5619,9 @@ open class CarPlayHostActivity : ComponentActivity() {
 
             override fun onTransportError(message: String) {
                 runOnUiThread {
+                    if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return@runOnUiThread
                     if (controllerGeneration != restartGeneration || startupRetryStopped) return@runOnUiThread
+                    endKx11ClusterSession()
                     callPopupSessionReady = false
                     updateCallPopupGuard()
                     startupRetryBudget.disconnected()
@@ -5729,7 +5790,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             }
         }
         snapshot.sink.setScreenStreamActiveChangedListener { type, active ->
-            onScreenStreamStateChanged(restartGeneration, type, active)
+            onScreenStreamStateChanged(generation, type, active)
         }
         currentSurface?.let(::attachSurface)
         val serviceReused = snapshot.controller.hasActiveAirPlayAttachment()
@@ -6294,6 +6355,7 @@ open class CarPlayHostActivity : ComponentActivity() {
         startupRetryBudget.disconnected()
         startupRetryButton?.visibility = View.GONE
         appendLog(reason)
+        endKx11ClusterSession()
         activeScreenStreamTypes.clear()
         ClusterActivityOutput.setStreamActive(false)
         setConnectionStage(reason)
@@ -6334,6 +6396,8 @@ open class CarPlayHostActivity : ComponentActivity() {
             }
         }
     }
+
+    private var stopKx11ThemeObserve: (() -> Unit)? = null
 
     private val kx11ClusterNaviListener: (Boolean) -> Unit = { _ ->
         runOnUiThread {
@@ -6541,6 +6605,7 @@ open class CarPlayHostActivity : ComponentActivity() {
 
     private fun shutdown(terminateProcess: Boolean, reason: String, completion: () -> Unit = {}) {
         if (!shuttingDown.compareAndSet(false, true)) { completion(); return }
+        endKx11ClusterSession()
         callPopupSessionReady = false
         updateCallPopupGuard()
         cancelReconnect()
@@ -6571,7 +6636,8 @@ open class CarPlayHostActivity : ComponentActivity() {
             applicationContext.stopService(Intent(applicationContext, DiPlaySessionService::class.java))
             teardownExecutor.shutdown()
             mainHandler.post { completion() }
-            if (terminateProcess) Process.killProcess(Process.myPid())
+            // Let queued DIM hand-back finish, including a late OEM service connection.
+            if (terminateProcess && !Kx11ClusterDisplay.supported()) Process.killProcess(Process.myPid())
         }
     }
 
@@ -6720,7 +6786,7 @@ open class CarPlayHostActivity : ComponentActivity() {
 
     private fun attachSurface(surface: Surface) {
         sink?.setSurface(SCREEN_TYPE_MAIN, surface)
-        if (AirPlayPersistence.loadClusterMapEnabled(this)) {
+        if (clusterMapRequested()) {
             if (clusterOutputReady()) clusterSurface?.let { sink?.setSurface(SCREEN_TYPE_ALT, it) }
         } else {
             sink?.setSurface(SCREEN_TYPE_ALT, surface)
@@ -6893,6 +6959,7 @@ open class CarPlayHostActivity : ComponentActivity() {
 
     private fun onScreenStreamStateChanged(generation: Int, type: Int, active: Boolean) {
         runOnUiThread {
+            if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this)) return@runOnUiThread
             if (shuttingDown.get() || generation != restartGeneration) return@runOnUiThread
             if (type == SCREEN_TYPE_MAIN && !active) clearIphoneCornerMask()
             if (active) {

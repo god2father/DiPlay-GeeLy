@@ -52,86 +52,55 @@ object Kx11DimMenuController {
     private var menuInstance: Any? = null
     private var switchNaviModeMethod: Method? = null
     private var naviActive = false
+    private val themedWindow = ThemedWindowOwner()
     private var layoutRequested = false
     private var pendingMode: Int? = null
     private var pendingRetry: ScheduledFuture<*>? = null
 
-    private fun isLayoutSyncEnabled(app: Context): Boolean =
+    private fun navigationLayoutEnabled(app: Context): Boolean =
         Kx11DimSettings.clusterFullNaviLayoutEnabled(app) ||
             app.getSharedPreferences("xcertplay_airplay", Context.MODE_PRIVATE)
                 .getBoolean("cluster_map_enabled", false)
 
     fun warmup(context: Context) {
         val app = context.applicationContext
-        if (!Kx11DimSettings.isSupported()) return
-        if (!isLayoutSyncEnabled(app)) return
-        worker.execute { ensureInitialized(app) }
+        if (Kx11DimSettings.isSupported() && navigationLayoutEnabled(app)) worker.execute { ensureInitialized(app) }
     }
 
-    fun onNaviActiveChanged(context: Context, active: Boolean) {
-        val app = context.applicationContext
+    fun onNaviActiveChanged(context: Context, active: Boolean) = updateLayout(context) { naviActive = active }
+
+    /** Tokens carry no Activity or Window references and may be released out of order. */
+    internal class ThemedWindowOwner {
+        private var current: Any? = null
+        val active get() = current != null
+        fun shown(token: Any) { current = token }
+        fun dismissed(token: Any) { if (current === token) current = null }
+    }
+
+    fun themedWindowShown(context: Context, token: Any) = updateLayout(context) { themedWindow.shown(token) }
+
+    fun themedWindowDismissed(context: Context, token: Any) = updateLayout(context) { themedWindow.dismissed(token) }
+
+    fun settingChanged(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) = updateLayout(context) {}
+
+    private fun updateLayout(context: Context, change: () -> Unit) {
         if (!Kx11DimSettings.isSupported()) return
+        val app = context.applicationContext
         worker.execute {
-            val enabled = isLayoutSyncEnabled(app)
-            val targetMode: Int? = synchronized(lock) {
-                naviActive = active
+            val full = synchronized(lock) {
+                change()
+                val wanted = themedWindow.active || naviActive && navigationLayoutEnabled(app)
+                if (wanted == layoutRequested) return@execute
                 pendingRetry?.cancel(false)
                 pendingRetry = null
-                if (active && enabled) {
-                    if (layoutRequested) null
-                    else {
-                        layoutRequested = true
-                        MODE_FULL_NAVI
-                    }
-                } else {
-                    if (!layoutRequested) null
-                    else {
-                        layoutRequested = false
-                        MODE_DEFAULT
-                    }
-                }
+                layoutRequested = wanted
+                wanted
             }
-            if (targetMode != null) {
-                dispatchSwitch(app, targetMode, allowSingleRetry = targetMode == MODE_FULL_NAVI)
-            }
+            dispatchSwitch(app, if (full) MODE_FULL_NAVI else MODE_DEFAULT)
         }
     }
 
-    fun settingChanged(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) {
-        val app = context.applicationContext
-        if (!Kx11DimSettings.isSupported()) return
-        worker.execute {
-            val effectiveEnabled = isLayoutSyncEnabled(app)
-            if (effectiveEnabled) {
-                ensureInitialized(app)
-                val shouldApplyNow = synchronized(lock) {
-                    if (naviActive && !layoutRequested) {
-                        layoutRequested = true
-                        true
-                    } else {
-                        false
-                    }
-                }
-                if (shouldApplyNow) {
-                    dispatchSwitch(app, MODE_FULL_NAVI, allowSingleRetry = true)
-                }
-            } else {
-                val shouldRestore = synchronized(lock) {
-                    pendingRetry?.cancel(false)
-                    pendingRetry = null
-                    pendingMode = null
-                    val prev = layoutRequested
-                    layoutRequested = false
-                    prev
-                }
-                if (shouldRestore) {
-                    dispatchSwitch(app, MODE_DEFAULT, allowSingleRetry = false)
-                }
-            }
-        }
-    }
-
-    private fun dispatchSwitch(app: Context, mode: Int, allowSingleRetry: Boolean) {
+    private fun dispatchSwitch(app: Context, mode: Int) {
         ensureInitialized(app)
         synchronized(lock) { pendingMode = mode }
         val ok = resolveMenuIfReadyAndInvoke(mode)
@@ -141,30 +110,25 @@ object Kx11DimMenuController {
             }
             return
         }
-        if (allowSingleRetry) {
-            // Single delayed fallback in case the OEM Binder finishes connecting without invoking
-            // IConnectWatcher; never loops.
-            val future = worker.schedule({
-                val stillWanted = synchronized(lock) {
-                    pendingRetry = null
-                    pendingMode == mode &&
-                        layoutRequested &&
-                        naviActive &&
-                        isLayoutSyncEnabled(app)
+        // Single delayed fallback in case the OEM Binder finishes connecting without invoking
+        // IConnectWatcher; never loops.
+        val future = worker.schedule({
+            val stillWanted = synchronized(lock) {
+                pendingRetry = null
+                pendingMode == mode && layoutRequested == (mode == MODE_FULL_NAVI)
+            }
+            if (!stillWanted) return@schedule
+            val retryOk = resolveMenuIfReadyAndInvoke(mode)
+            synchronized(lock) {
+                if (retryOk && pendingMode == mode) {
+                    pendingMode = null
+                } else if (!retryOk && !connected) {
+                    // Keep pendingMode armed for onConnected() callback if binder connects later.
+                    Log.i(TAG, "Deferred switchNaviMode($mode) awaiting IConnectWatcher.onConnected")
                 }
-                if (!stillWanted) return@schedule
-                val retryOk = resolveMenuIfReadyAndInvoke(mode)
-                synchronized(lock) {
-                    if (retryOk && pendingMode == mode) {
-                        pendingMode = null
-                    } else if (!retryOk && !connected) {
-                        // Keep pendingMode armed for onConnected() callback if binder connects later.
-                        Log.i(TAG, "Deferred switchNaviMode($mode) awaiting IConnectWatcher.onConnected")
-                    }
-                }
-            }, FIRST_BIND_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
-            synchronized(lock) { pendingRetry = future }
-        }
+            }
+        }, FIRST_BIND_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
+        synchronized(lock) { pendingRetry = future }
     }
 
     private fun ensureInitialized(app: Context) {
@@ -255,7 +219,7 @@ object Kx11DimMenuController {
                 connected = true
                 root = rootInstance
                 modeToReplay = when (val pending = pendingMode) {
-                    MODE_FULL_NAVI -> if (layoutRequested && naviActive) pending else null
+                    MODE_FULL_NAVI -> if (layoutRequested) pending else null
                     else -> pending
                 }
             }

@@ -9,6 +9,20 @@ import org.junit.Test
 
 class Kx11DimMenuControllerTest {
 
+    @Test
+    fun obsoleteDismissDoesNotReleaseSuccessorWindow() {
+        val owner = Kx11DimMenuController.ThemedWindowOwner()
+        val first = Any()
+        val second = Any()
+        owner.shown(first)
+        owner.shown(second)
+        owner.dismissed(first)
+        assertTrue(owner.active)
+        owner.dismissed(second)
+        owner.dismissed(second)
+        assertFalse(owner.active)
+    }
+
     interface FakeConnectWatcher {
         fun onConnected()
         fun onDisConnected()

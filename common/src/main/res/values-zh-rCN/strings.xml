@@ -1025,6 +1025,13 @@
     <string name="kx11_no_duck_music_description">禁止 CarPlay 提示音与临时降音焦点衰减音乐音量，保持满音量播放（建议同时关闭手机导航 App 及原车设置中的导航压低媒体选项）。重连 CarPlay 后生效。</string>
     <string name="kx11_cluster_full_navi_title">仪表全屏导航画布联动（KX11 实验）</string>
     <string name="kx11_cluster_full_navi_description">导航开始时单次切换原车全屏导航视图（避让顶栏车速与底栏状态，不抢占左侧拨杆切油耗/胎压），非导航或关闭开关自动保留/恢复原车三分区仪表。默认关闭。</string>
+    <string name="kx11_themed_cluster_title">自定义主题仪表盘（实验性）</string>
+    <string name="kx11_themed_cluster_description">连接 CarPlay 时常驻主题仪表。导航时中间显示地图，听歌时显示封面。车速或档位不可用时显示横线。已有连接时，切换此开关需要重连。</string>
+    <string name="kx11_themed_cluster_style_title">仪表盘主题样式</string>
+    <string name="kx11_theme_singer_heritage">Singer 911 黑盘绿字（复古制表）</string>
+    <string name="kx11_theme_porsche_911">保时捷 911 经典炮筒（竞速黄针）</string>
+    <string name="kx11_theme_rolls_royce">劳斯莱斯 动力储备（反向储备表）</string>
+    <string name="kx11_theme_saab_night_panel">萨博 Night Panel 暗夜战机（高转自动唤醒）</string>
     <string name="kx11_wake_guard_channel">休眠唤醒自启守护</string>
     <string name="kx11_wake_guard_running">已就绪：休眠唤醒后自动开启热点并启动 DiPlay</string>
 </resources>
