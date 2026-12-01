@@ -122,7 +122,8 @@ internal class Kx11DimNaviBinder(private val remote: IBinder) {
         }
     }
 
-    private fun sanitizeCsv(raw: String): String = raw.replace(',', ' ').trim()
+    private fun sanitizeCsv(raw: String): String =
+        raw.replace(',', ' ').replace('\r', ' ').replace('\n', ' ').trim()
 
     companion object {
         const val PACKAGE_NAME = "com.autolink.diminteraction"
@@ -241,6 +242,9 @@ internal class Kx11DimNaviPublisher(
                         shouldSchedule = false
                         notifyBecameActive = false
                     } else {
+                        if (routeState.consumeLaneGuidanceHide()) {
+                            currentLanes = emptyList()
+                        }
                         val hasGuidance = routeState.currentApple() != null
                         notifyBecameActive = hasGuidance && !routeActive
                         if (notifyBecameActive) routeActive = true
@@ -324,6 +328,18 @@ internal class Kx11DimNaviPublisher(
         }
     }
 
+    /** Resets cached DIM state after a Binder reconnect so the restarted OEM service gets a full replay. */
+    fun onBinderReconnected() {
+        synchronized(lock) {
+            naviActiveOnDim = false
+            lastFrame = null
+            lastTurnId = -1
+            lastSentCurrentRoad = ""
+            lastStatusSentMs = 0L
+        }
+        flushNow()
+    }
+
     fun flushNow() {
         val frameToEmit: RenderedFrame
         val needStatusAssert: Boolean
@@ -345,8 +361,7 @@ internal class Kx11DimNaviPublisher(
                 }
             } else {
                 val turnId = Kx11DimNaviMapper.turnId(apple.type, apple.drivingSide)
-                val activeLanes = if (apple.laneGuidanceShowing == false) emptyList() else currentLanes
-                val encodedLanes = Kx11DimNaviMapper.encodeLanes(activeLanes)?.toList().orEmpty()
+                val encodedLanes = Kx11DimNaviMapper.encodeLanes(currentLanes)?.toList().orEmpty()
                 val rawEta = apple.remainingSeconds?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt() ?: 0
                 val remainingMeters = apple.remainingMeters?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt() ?: 0
                 val next = RenderedFrame(
@@ -459,13 +474,15 @@ internal class Kx11TrafficLightProbe(
     private val lock = Any()
     private var running = false
     private var remainingSeconds = 0
-    private var waitingForBinder = false
+    private var binderRetries = 0
     private var emittedAny = false
 
     private val tickTask = Runnable { step() }
     private val clearTask = Runnable { finishAndClear() }
 
     fun isRunning(): Boolean = synchronized(lock) { running }
+
+    fun remainingSeconds(): Int = synchronized(lock) { if (running) remainingSeconds else 0 }
 
     fun start(durationSeconds: Int = DEFAULT_DURATION_SECONDS) {
         val clamped = durationSeconds.coerceIn(1, 60)
@@ -474,7 +491,7 @@ internal class Kx11TrafficLightProbe(
         synchronized(lock) {
             running = true
             remainingSeconds = clamped
-            waitingForBinder = false
+            binderRetries = 0
             emittedAny = false
         }
         step()
@@ -482,8 +499,8 @@ internal class Kx11TrafficLightProbe(
 
     fun onBinderReady() {
         val shouldResume = synchronized(lock) {
-            if (running && waitingForBinder) {
-                waitingForBinder = false
+            if (running && binderRetries > 0) {
+                binderRetries = 0
                 true
             } else {
                 false
@@ -503,7 +520,7 @@ internal class Kx11TrafficLightProbe(
             val hadEmitted = emittedAny
             running = false
             remainingSeconds = 0
-            waitingForBinder = false
+            binderRetries = 0
             emittedAny = false
             wasRunning || hadEmitted
         }
@@ -521,24 +538,32 @@ internal class Kx11TrafficLightProbe(
         }
         val remote = binderProvider()
         if (remote == null) {
+            val firstWait: Boolean
             val shouldRetry = synchronized(lock) {
-                if (!running) false
-                else if (!waitingForBinder) {
-                    waitingForBinder = true
+                if (!running) {
+                    firstWait = false
+                    false
+                } else if (binderRetries < MAX_BINDER_RETRIES) {
+                    firstWait = binderRetries == 0
+                    binderRetries++
                     true
                 } else {
+                    firstWait = false
                     running = false
-                    waitingForBinder = false
+                    remainingSeconds = 0
+                    binderRetries = 0
                     false
                 }
             }
             if (shouldRetry) {
+                if (firstWait) runCatching { onStateChanged(true, current) }
                 scheduleDelayed(BINDER_RETRY_MS, tickTask)
             } else {
                 runCatching { onStateChanged(false, 0) }
             }
             return
         }
+        synchronized(lock) { binderRetries = 0 }
 
         val status = when {
             current > 3 -> Kx11DimNaviBinder.LIGHT_STATUS_RED_COUNTDOWN
@@ -575,7 +600,7 @@ internal class Kx11TrafficLightProbe(
             val active = running
             running = false
             remainingSeconds = 0
-            waitingForBinder = false
+            binderRetries = 0
             emittedAny = false
             active
         }
@@ -604,6 +629,7 @@ internal class Kx11TrafficLightProbe(
         const val TICK_INTERVAL_MS = 1_000L
         const val GREEN_HOLD_MS = 2_000L
         const val BINDER_RETRY_MS = 400L
+        const val MAX_BINDER_RETRIES = 5
     }
 }
 
@@ -626,6 +652,18 @@ object Kx11DimNaviBridge {
     fun isNaviActive(): Boolean = naviActive
 
     fun isTrafficLightProbeRunning(): Boolean = trafficLightProbe?.isRunning() == true
+
+    fun trafficLightProbeRemainingSeconds(): Int = trafficLightProbe?.remainingSeconds() ?: 0
+
+    fun setTrafficLightProbeListener(listener: ((Boolean, Int) -> Unit)?) {
+        trafficLightListener = listener
+    }
+
+    fun clearTrafficLightProbeListener(expected: (Boolean, Int) -> Unit) {
+        if (trafficLightListener === expected) {
+            trafficLightListener = null
+        }
+    }
 
     fun setClusterNaviActiveListener(listener: ((Boolean) -> Unit)?) {
         clusterNaviListener = listener
@@ -654,7 +692,7 @@ object Kx11DimNaviBridge {
             }
             Log.i(TAG, "Connected to DIMNaviInteractioncService")
             workerHandler?.post {
-                publisher?.flushNow()
+                publisher?.onBinderReconnected()
                 trafficLightProbe?.onBinderReady()
             }
         }

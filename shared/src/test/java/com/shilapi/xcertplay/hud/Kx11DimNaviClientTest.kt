@@ -310,6 +310,78 @@ class Kx11DimNaviClientTest {
         assertEquals(2, fakeService.emittedToQnx.size)
         assertNull(fakeService.emittedToQnx[1].lanes)
         assertEquals(listOf("Outer Ring Rd"), fakeService.extensionRoadHistory)
+
+        // A subsequent 0x5204 lane frame at the next intersection must display immediately even if
+        // 0x5201 does not re-send LaneGuidanceShowing=1.
+        clock.advanceBy(1_000L)
+        publisher.onFrame(laneFrameSingleRightHighlight())
+        clock.advanceBy(200L)
+        assertEquals(3, fakeService.emittedToQnx.size)
+        assertEquals(listOf("0,33"), fakeService.emittedToQnx[2].lanes)
+    }
+
+    @Test
+    fun replaysFullNavigationStateAfterBinderReconnect() {
+        val fakeService = FakeDimNaviServiceBinder()
+        val clock = FakeScheduler()
+        val publisher = Kx11DimNaviPublisher(
+            binderProvider = { fakeService },
+            scheduleDelayed = clock::schedule,
+            cancelScheduled = clock::cancel,
+            elapsedRealtimeMs = { clock.nowMs },
+            nanoTime = { clock.nowMs * 1_000_000L },
+        )
+
+        publisher.onFrame(maneuverFrame(id = 4, type = 1, road = "Middle Ring"))
+        publisher.onFrame(
+            routeFrame(
+                state = 1,
+                distNext = 400,
+                distDest = 3000,
+                etaSec = 300,
+                maneuverId = 4,
+                currentRoad = "West Ave",
+            ),
+        )
+        clock.advanceBy(200L)
+        assertEquals(1, fakeService.emittedToQnx.size)
+
+        // Simulate DIMNaviInteractioncService restarting: onBinderReconnected must force full replay
+        // (including TX=17 currentRoad and TX=1 STATUS_SUCCEED) even when the route frame hasn't changed.
+        fakeService.txHistory.clear()
+        publisher.onBinderReconnected()
+        assertEquals(2, fakeService.emittedToQnx.size)
+        assertEquals(Kx11DimNaviBinder.STATUS_SUCCEED, fakeService.emittedToQnx[1].status)
+        assertEquals(listOf("West Ave", "West Ave"), fakeService.extensionRoadHistory)
+    }
+
+    @Test
+    fun trafficLightProbeWaitsForColdBinderAndResumesOnBinderReady() {
+        var connectedBinder: Binder? = null
+        val fakeService = FakeDimNaviServiceBinder()
+        val clock = FakeScheduler()
+        val states = mutableListOf<Pair<Boolean, Int>>()
+        val probe = Kx11TrafficLightProbe(
+            binderProvider = { connectedBinder },
+            scheduleDelayed = clock::schedule,
+            cancelScheduled = clock::cancel,
+            onStateChanged = { running, rem -> states += running to rem },
+        )
+
+        probe.start(durationSeconds = 5)
+        assertTrue(probe.isRunning())
+        assertEquals(5, probe.remainingSeconds())
+        assertEquals(listOf(true to 5), states)
+
+        // Survive >800ms cold-bind delay without aborting
+        clock.advanceBy(800L)
+        assertTrue(probe.isRunning())
+        assertTrue(fakeService.trafficLightHistory.isEmpty())
+
+        // Binder connects -> resumes immediately
+        connectedBinder = fakeService
+        probe.onBinderReady()
+        assertEquals(listOf("2,1,5,8"), fakeService.trafficLightHistory)
     }
 
     @Test

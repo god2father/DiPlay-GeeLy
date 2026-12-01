@@ -233,6 +233,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private var rootScroll: ScrollView? = null
     private var settingsRailScroll: ScrollView? = null
     private var kx11TrafficLightProbeButton: Button? = null
+    private val kx11TrafficLightListener: (Boolean, Int) -> Unit = { running, remaining ->
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            kx11TrafficLightProbeButton?.text = kx11TrafficLightProbeLabel(running, remaining)
+        }
+    }
     private var reconnectBar: View? = null
     private var readinessCard: LinearLayout? = null
     private var searchIndexSink: MutableList<String>? = null
@@ -628,6 +634,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     }
 
     override fun onDestroy() {
+        com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clearTrafficLightProbeListener(kx11TrafficLightListener)
         settingsSearchPopup?.dismiss()
         appearanceObserverRemoval?.invoke()
         appearanceObserverRemoval = null
@@ -754,6 +761,9 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         if (page != "settings") clearSettingsSearchState()
         status = null; homeLastProblem = null; connectButton = null; disconnectButton = null; lastRunning = null; carButtonCard = null
         kx11TrafficLightProbeButton = null
+        if (page != "kx11_hub") {
+            com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clearTrafficLightProbeListener(kx11TrafficLightListener)
+        }
         reconnectBar = null
         readinessCard = null
         exportButton = null
@@ -7440,28 +7450,20 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 com.shilapi.xcertplay.hud.Kx11DimSettings.setNaviHudEnabled(this, enabled)
                 com.shilapi.xcertplay.hud.Kx11DimNaviBridge.settingChanged(this, enabled)
             }
-            val initialProbeLabel = if (com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()) {
-                getString(R.string.kx11_traffic_light_probe_green)
-            } else {
-                getString(R.string.kx11_traffic_light_probe_btn)
-            }
-            val probeBtn = button(initialProbeLabel, false) {
+            val probeRunning = com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()
+            val probeRemaining = com.shilapi.xcertplay.hud.Kx11DimNaviBridge.trafficLightProbeRemainingSeconds()
+            val probeBtn = button(kx11TrafficLightProbeLabel(probeRunning, probeRemaining), false) {
                 if (com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()) {
                     com.shilapi.xcertplay.hud.Kx11DimNaviBridge.cancelTrafficLightProbe()
                 } else {
-                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.probeTrafficLightCountdown(this) { running, remaining ->
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            kx11TrafficLightProbeButton?.text = when {
-                                !running -> getString(R.string.kx11_traffic_light_probe_btn)
-                                remaining > 0 -> getString(R.string.kx11_traffic_light_probe_running, remaining)
-                                else -> getString(R.string.kx11_traffic_light_probe_green)
-                            }
-                        }
-                    }
+                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.probeTrafficLightCountdown(
+                        context = this,
+                        onStateChanged = kx11TrafficLightListener,
+                    )
                 }
             }
             kx11TrafficLightProbeButton = probeBtn
+            com.shilapi.xcertplay.hud.Kx11DimNaviBridge.setTrafficLightProbeListener(kx11TrafficLightListener)
             card.addView(probeBtn, matchButton(12, 56))
             card.addView(
                 label(getString(R.string.kx11_traffic_light_probe_description), 14, MUTED).apply {
@@ -7553,6 +7555,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 matchButton(12, 56),
             )
         }
+    }
+
+    private fun kx11TrafficLightProbeLabel(running: Boolean, remaining: Int): String = when {
+        !running -> getString(R.string.kx11_traffic_light_probe_btn)
+        remaining > 0 -> getString(R.string.kx11_traffic_light_probe_running, remaining)
+        else -> getString(R.string.kx11_traffic_light_probe_green)
     }
 
     private fun showKx11ClusterProbeLabDialog() {

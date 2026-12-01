@@ -63,6 +63,7 @@ internal class BydHudRouteState(
     private var currentRoad = ""
     private var destinationName = ""
     private var laneGuidanceShowing: Boolean? = null
+    private var lastRouteHidLanes = false
     private var arrivalEpochSeconds: Long? = null
     private var remainingSeconds: Long? = null
     private var remainingMeters: Long? = null
@@ -78,6 +79,13 @@ internal class BydHudRouteState(
             ROUTE_GUIDANCE_MANEUVER_UPDATE -> parseManeuverUpdate(payload)
             else -> BydHudRouteChange.NONE
         }
+    }
+
+    /** True once when the most recent `0x5201` frame explicitly carried `LaneGuidanceShowing = 0`. */
+    fun consumeLaneGuidanceHide(): Boolean {
+        val hidden = lastRouteHidLanes
+        lastRouteHidLanes = false
+        return hidden
     }
 
     fun current(): BydHudGuidance? {
@@ -120,6 +128,7 @@ internal class BydHudRouteState(
         currentRoad = ""
         destinationName = ""
         laneGuidanceShowing = null
+        lastRouteHidLanes = false
         arrivalEpochSeconds = null
         remainingSeconds = null
         remainingMeters = null
@@ -172,6 +181,7 @@ internal class BydHudRouteState(
             holdingAcrossDrop = false
         }
         lastRouteUpdateNs = nanoTime()
+        lastRouteHidLanes = false
         var state: Int? = null
         var distance: Int? = null
         var firstManeuver: Int? = null
@@ -191,7 +201,11 @@ internal class BydHudRouteState(
                     listPresent = true
                     if (valueLength >= 2) firstManeuver = u16(data, value)
                 }
-                type == 0x12 && valueLength >= 1 -> laneGuidanceShowing = data[value] != 0.toByte()
+                type == 0x12 && valueLength >= 1 -> {
+                    val showing = data[value] != 0.toByte()
+                    laneGuidanceShowing = showing
+                    if (!showing) lastRouteHidLanes = true
+                }
             }
         }
 
