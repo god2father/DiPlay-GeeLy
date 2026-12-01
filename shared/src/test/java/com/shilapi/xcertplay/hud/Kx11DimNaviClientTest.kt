@@ -160,12 +160,14 @@ class Kx11DimNaviClientTest {
         }
 
         fun advanceBy(ms: Long) {
-            nowMs += ms
+            val target = nowMs + ms
             while (true) {
-                val due = scheduled.entries.filter { it.value <= nowMs }.minByOrNull { it.value } ?: break
+                val due = scheduled.entries.filter { it.value <= target }.minByOrNull { it.value } ?: break
                 scheduled.remove(due.key)
+                nowMs = due.value
                 due.key.run()
             }
+            nowMs = target
         }
     }
 

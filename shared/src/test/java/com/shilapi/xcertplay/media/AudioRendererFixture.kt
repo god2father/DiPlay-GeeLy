@@ -13,5 +13,5 @@ internal fun audioRendererFixture(
     return type.declaredConstructors.single { !it.isSynthetic }.apply { isAccessible = true }
         .newInstance(format, false, false, 0, 0, coordinator,
             0, bufferMillis, report, null, null, null, AudioOutputRoutes(), false, false,
-            { _: Any -> }, 0L, false, null, false)
+            true, null, { _: Any -> }, 0L, false, null, false)
 }
