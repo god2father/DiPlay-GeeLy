@@ -5566,6 +5566,7 @@ open class CarPlayHostActivity : ComponentActivity() {
             headrestNavigation = Kx11ClusterDisplay.supported() && Kx11HeadrestAudioRoute.isEnabled(this),
             duckMusicOnTransientDuck = !com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
             ignoreNavigationDuck = com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
+            mediaClockTrimEnabled = !Kx11ClusterDisplay.supported(),
         )
     }
 

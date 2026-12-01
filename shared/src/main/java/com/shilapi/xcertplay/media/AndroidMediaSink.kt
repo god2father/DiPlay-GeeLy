@@ -1,4 +1,4 @@
-﻿package com.shilapi.xcertplay.media
+package com.shilapi.xcertplay.media
 
 import android.content.Context
 import android.content.BroadcastReceiver
@@ -109,6 +109,8 @@ class AndroidMediaSink(
      */
     private val ignoreNavigationDuck: Boolean = false,
     headrestNavigation: Boolean = false,
+    /** When false (e.g. KX11_A2), keeps AudioTrack at native sample rate instead of calling setPlaybackRate(). */
+    private val mediaClockTrimEnabled: Boolean = true,
 ) : MediaSink {
     // Each downlink publishes its own reference; a mic must match that stream and sample rate.
     private val callEchoReferences = ConcurrentHashMap<AudioStreamId, EchoReference>()
@@ -143,9 +145,18 @@ class AndroidMediaSink(
 
     private val navigationPromptFocus = NavigationPromptFocus(
         appContext,
-        promptFocusEnabled = navigationPromptAudioFocus && !headrestNavigation,
+        promptFocusEnabled = navigationPromptAudioFocus || headrestNavigation,
         audioFocusEnabled = audioFocusEnabled,
-        attributes = { navigationRouteAttributes(navigationChannel) },
+        attributes = {
+            if (headrestNavigation) {
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            } else {
+                navigationRouteAttributes(navigationChannel)
+            }
+        },
         report = onAudioDiagnostic,
     )
 
@@ -837,6 +848,8 @@ class AndroidMediaSink(
             audioOutputRoutes,
             unifiedMediaOutput,
             ignoreNavigationDuck = ignoreNavigationDuck,
+            mediaClockTrimEnabled = mediaClockTrimEnabled,
+            navigationPromptFocus = navigationPromptFocus,
             echoReference = echoReference,
             voiceFilter = callVoiceFilter && format.audioType == TELEPHONY_AUDIO_TYPE,
             onReleased = { renderer ->
@@ -1882,6 +1895,8 @@ private class AudioRenderer(
     private val audioOutputRoutes: AudioOutputRoutes,
     private val unifiedMediaOutput: Boolean,
     private val ignoreNavigationDuck: Boolean = false,
+    private val mediaClockTrimEnabled: Boolean = true,
+    private val navigationPromptFocus: NavigationPromptFocus? = null,
     private val onReleased: (AudioRenderer) -> Unit,
     private val ambientSinkToken: Long,
     private val speakerphoneCall: Boolean = false,
@@ -2209,11 +2224,12 @@ private class AudioRenderer(
         val capacityBytes = built.bufferSizeInFrames * frameBytes
         startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
         // Only music plays long enough for the clocks to drift apart; calls keep their echo reference exact.
-        clockTrim = if (mappedChannel == AudioChannel.MEDIA) MediaClockTrim(format.sampleRate, (startThresholdBytes / frameBytes).toLong(),
+        clockTrim = if (mappedChannel == AudioChannel.MEDIA && mediaClockTrimEnabled) MediaClockTrim(format.sampleRate, (startThresholdBytes / frameBytes).toLong(),
             measuresTarget = true) else null
         val trackMetadata = runCatching {
             "api=${Build.VERSION.SDK_INT} trackState=${built.state} trackRate=${built.sampleRate} " +
                 "usage=${trackAttributes?.usage} contentType=${trackAttributes?.contentType} " +
+                "clockTrim=${if (clockTrim != null) "on" else "off"} " +
                 "attributesSource=${if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "track" else "configured"}"
         }.getOrDefault("api=${Build.VERSION.SDK_INT} trackMetadata=unavailable")
         report("Audio: ready audioType=${format.audioType} codec=${format.codec} " +
@@ -2680,6 +2696,7 @@ private class AudioRenderer(
         underrunsAtPlaybackStart = track.underrunCount
         headAtPlaybackStart = track.playbackHeadPosition
         clockTrim?.measureAgain()
+        if (headrestTrack) navigationPromptFocus?.onDuck()
         track.play()
         playbackStarted = true
         reportNavigationPlayback(track)
@@ -2757,6 +2774,7 @@ private class AudioRenderer(
                 if (playbackStarted || prebufferBytes > 0) {
                     track.pause()
                     track.flush()
+                    navigationPromptFocus?.onUnduck()
                     bufferProgress = AudioBufferProgress(frameBytes)
                     playbackStarted = false
                     prebufferBytes = 0
@@ -2768,6 +2786,7 @@ private class AudioRenderer(
             if (playbackStarted && queue.isEmpty() && bufferProgress.queuedBytes(track.playbackHeadPosition) == 0L &&
                 System.nanoTime() - lastPcmWriteNs >= BUFFER_TAIL_WAIT_NS) {
                 track.pause()
+                navigationPromptFocus?.onUnduck()
                 playbackStarted = false
                 prebufferBytes = 0
             }
@@ -2925,6 +2944,7 @@ private class AudioRenderer(
                 // Best effort.
             }
         }
+        if (headrestTrack) runCatching { navigationPromptFocus?.onUnduck() }
         runCatching { releasedTrack?.let(audioFocusCoordinator::release) }
             .onFailure { error -> runCatching { report("Audio: focus release failed: ${error.message}") } }
         released = true

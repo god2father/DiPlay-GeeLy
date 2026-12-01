@@ -156,6 +156,32 @@ class NavigationPromptFocusTest {
         assertTrue(reports.toString(), reports.any { it.startsWith("Audio: navigation prompt focus released reason=closed") })
     }
 
+    @Test fun headrestNavigationRequestsGuidanceFocusEvenWithoutOptInSetting() {
+        val sink = AndroidMediaSink(
+            context = context,
+            audioFocusEnabled = true,
+            navigationPromptAudioFocus = false,
+            headrestNavigation = true,
+            duckMusicOnTransientDuck = false,
+            mediaClockTrimEnabled = false,
+            onAudioDiagnostic = reports::add,
+        )
+        sink.onAudioDuck(true)
+        val sent = shadowOf(manager).lastAudioFocusRequest
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK, sent.durationHint)
+        assertTrue(
+            reports.toString(),
+            reports.any {
+                it.startsWith("Audio: navigation prompt focus requested") &&
+                    it.contains("usage=${AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE} ")
+            },
+        )
+        sink.onAudioDuck(false)
+        idle(NavigationPromptFocus.RELEASE_DELAY_MILLIS)
+        assertTrue(abandoned(sent))
+        sink.close()
+    }
+
     private fun focus(enabled: Boolean = true, audioFocus: Boolean = true, channel: Int = 0) =
         NavigationPromptFocus(context, enabled, audioFocus, { navigationRouteAttributes(channel) }, reports::add)
             .also(helpers::add)
