@@ -1094,4 +1094,11 @@
     <string name="kx11_cluster_lab_reset_btn">Restore OEM defaults (dismiss window + release focus + cancel probe)</string>
     <string name="kx11_wake_guard_channel">Startup wake guard</string>
     <string name="kx11_wake_guard_running">Ready to auto-start CarPlay after sleep wake-up</string>
+    <string name="kx11_hub_title">Xingyue L (KX11)</string>
+    <string name="kx11_hub_summary">AR-HUD detailed navigation, traffic light test, headrest audio, and cluster lab</string>
+    <string name="kx11_hub_section_title">Xingyue L (KX11_A2) Features &amp; Tests</string>
+    <string name="kx11_traffic_light_probe_btn">Test AR-HUD traffic light countdown (15 s)</string>
+    <string name="kx11_traffic_light_probe_running">Stop traffic light test (%1$d s left)</string>
+    <string name="kx11_traffic_light_probe_green">Stop traffic light test (green — clearing…)</string>
+    <string name="kx11_traffic_light_probe_description">Sends a 15-second simulated straight red-light countdown directly to QNX AR-HUD (TX=28) and clears automatically when finished.</string>
 </resources>

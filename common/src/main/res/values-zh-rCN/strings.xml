@@ -1051,4 +1051,11 @@
     <string name="kx11_cluster_lab_reset_btn">一键恢复原车（撤窗 + 释放焦点 + 取消探测）</string>
     <string name="kx11_wake_guard_channel">休眠唤醒自启守护</string>
     <string name="kx11_wake_guard_running">已就绪：休眠唤醒后自动开启热点并启动 DiPlay</string>
+    <string name="kx11_hub_title">星越L 专属测试</string>
+    <string name="kx11_hub_summary">AR-HUD 详细导航、红绿灯倒计时测试、头枕导航音与仪表实验室</string>
+    <string name="kx11_hub_section_title">星越L（KX11_A2）新增功能与实车测试</string>
+    <string name="kx11_traffic_light_probe_btn">测试 AR-HUD 红绿灯倒计时（15 秒）</string>
+    <string name="kx11_traffic_light_probe_running">停止红绿灯测试（剩余 %1$d 秒）</string>
+    <string name="kx11_traffic_light_probe_green">停止红绿灯测试（绿灯亮起，即将清除…）</string>
+    <string name="kx11_traffic_light_probe_description">通过原厂 TX=28 接口向 QNX AR-HUD 发送 15 秒直行红灯模拟倒计时，结束后自动下发清除指令，不依赖车机高德。</string>
 </resources>

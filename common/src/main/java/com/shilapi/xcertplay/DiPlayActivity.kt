@@ -232,6 +232,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private var developerVersionTaps = 0
     private var rootScroll: ScrollView? = null
     private var settingsRailScroll: ScrollView? = null
+    private var kx11TrafficLightProbeButton: Button? = null
     private var reconnectBar: View? = null
     private var readinessCard: LinearLayout? = null
     private var searchIndexSink: MutableList<String>? = null
@@ -592,7 +593,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         availableUpdate = UpdateAvailability.available(this, version())
         // Back from the car settings: refresh the car hotspot reminder on the home page.
         if (!initialLaunch && !adbSwitchChangePending && !pausedForAdbSwitchChange &&
-            (page == "home" || page == "settings" || page == "connection" || page == "setup")) render()
+            (page == "home" || page == "settings" || page == "connection" || page == "setup" || page == "kx11_hub")) render()
         startAppearanceUpdates()
         pausedForAdbSwitchChange = false
         if (initialLaunch) {
@@ -752,6 +753,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         settingsSearchBox = null
         if (page != "settings") clearSettingsSearchState()
         status = null; homeLastProblem = null; connectButton = null; disconnectButton = null; lastRunning = null; carButtonCard = null
+        kx11TrafficLightProbeButton = null
         reconnectBar = null
         readinessCard = null
         exportButton = null
@@ -780,13 +782,14 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 compact -> 8
                 else -> 24
             }))
-            if (page == "settings") content.addView(reconnectBar(), LinearLayout.LayoutParams(-1, -2).apply {
+            if (page == "settings" || page == "kx11_hub") content.addView(reconnectBar(), LinearLayout.LayoutParams(-1, -2).apply {
                 bottomMargin = dp(SETTINGS_BLOCK_GAP_DP)
             })
             when (page) {
                 "connection" -> connectionSetup(content)
                 "setup" -> setupGuide(content)
                 "settings" -> settingsCategoryContent(content)
+                "kx11_hub" -> kx11HubPage(content)
                 "backup" -> backup(content)
                 else -> home(content)
             }
@@ -883,6 +886,9 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         }
         val returnCategory = connectionSettingsReturnCategory
         when {
+            page == "kx11_hub" -> {
+                page = "settings"
+            }
             page == "backup" -> {
                 stopBackupServer()
                 page = "settings"
@@ -1152,6 +1158,13 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         addView(split, LinearLayout.LayoutParams(-1, 0, 1f))
     }
 
+    private fun openKx11Hub() {
+        setSearchKeyboard(settingsSearchBox, false)
+        clearSettingsSearchState()
+        page = "kx11_hub"
+        render()
+    }
+
     private fun settingsRail(): LinearLayout = column().apply {
         background = rounded(SURFACE, BORDER)
         setPadding(dp(12), dp(12), dp(12), dp(12))
@@ -1159,7 +1172,71 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             addView(settingsRailDestination(category), matchButton(0, 52).apply {
                 bottomMargin = if (category == SettingsCategory.entries.last()) 0 else dp(8)
             })
+            if (category == SettingsCategory.OVERVIEW && com.shilapi.xcertplay.hud.Kx11DimSettings.isSupported()) {
+                addView(kx11HubRailDestination(), matchButton(0, 52).apply {
+                    bottomMargin = dp(8)
+                })
+            }
         }
+    }
+
+    private fun kx11HubRailDestination(): View {
+        val title = getString(R.string.kx11_hub_title)
+        return row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            foreground = focusRing(12)
+            contentDescription = title
+            background = android.graphics.drawable.RippleDrawable(
+                ColorStateList.valueOf(RIPPLE),
+                GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    cornerRadius = dp(12).toFloat()
+                },
+                null,
+            )
+            setPadding(dp(8), 0, dp(12), 0)
+            addView(View(this@DiPlayActivity).apply {
+                background = GradientDrawable().apply {
+                    setColor(ACCENT)
+                    cornerRadius = dp(2).toFloat()
+                }
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(4), dp(34)).apply { marginEnd = dp(10) })
+            addView(ImageView(this@DiPlayActivity).apply {
+                setImageResource(R.drawable.ic_dp_dashboard)
+                imageTintList = ColorStateList.valueOf(ACCENT)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(12) })
+            addView(label(title, 16, ACCENT, true,
+                centreGlyphs = usesChineseGlyphAlignment(resources.configuration.locales[0].language, title)),
+                LinearLayout.LayoutParams(0, -1, 1f))
+            setOnClickListener { openKx11Hub() }
+        }
+    }
+
+    private fun kx11HubSummaryCard(): LinearLayout = card().apply {
+        setPadding(dp(24), dp(10), dp(24), dp(10))
+        isClickable = true
+        isFocusable = true
+        foreground = android.graphics.drawable.LayerDrawable(arrayOf(
+            android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(RIPPLE), null, null),
+            focusRing((layoutCornerRadius() * 1.35f / resources.displayMetrics.density).roundToInt())))
+        contentDescription = getString(R.string.kx11_hub_title)
+        addView(row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(ImageView(this@DiPlayActivity).apply {
+                setImageResource(R.drawable.ic_dp_dashboard)
+                imageTintList = ColorStateList.valueOf(ACCENT)
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(20) })
+            addView(column().apply {
+                addView(label(getString(R.string.kx11_hub_title), 17, ACCENT, true))
+                addView(label(getString(R.string.kx11_hub_summary), 13, MUTED).apply { setPadding(0, dp(3), 0, 0) })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        })
+        setOnClickListener { openKx11Hub() }
     }
 
     private fun settingsRailDestination(category: SettingsCategory): View {
@@ -1281,6 +1358,10 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             val columns = row().apply { gravity = Gravity.TOP }
             val setup = column()
             setup.addView(settingsSectionHeading(R.string.settings_your_setup))
+            if (com.shilapi.xcertplay.hud.Kx11DimSettings.isSupported()) {
+                setup.addView(kx11HubSummaryCard(),
+                    LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = categoryGap })
+            }
             destinations.forEach { item ->
                 setup.addView(settingsSummaryCard(item.first, getString(item.second)),
                     LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = categoryGap })
@@ -1294,6 +1375,10 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             content.addView(columns, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(SETTINGS_BLOCK_GAP_DP) })
         } else {
             content.addView(settingsSectionHeading(R.string.settings_your_setup))
+            if (com.shilapi.xcertplay.hud.Kx11DimSettings.isSupported()) {
+                content.addView(kx11HubSummaryCard(),
+                    LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = categoryGap })
+            }
             destinations.forEach { item ->
                 content.addView(settingsSummaryCard(item.first, getString(item.second)),
                     LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = categoryGap })
@@ -2267,101 +2352,6 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
 
         filteredSection(content, SettingsSection.GEELY_NAVIGATION,
             getString(R.string.geely_vehicle), R.drawable.ic_dp_navigation) { card ->
-            if (com.shilapi.xcertplay.hud.Kx11DimSettings.isSupported()) {
-                toggle(
-                    card,
-                    getString(R.string.kx11_dim_navi_hud_title),
-                    getString(R.string.kx11_dim_navi_hud_description),
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.naviHudEnabled(this),
-                ) { enabled ->
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.setNaviHudEnabled(this, enabled)
-                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.settingChanged(this, enabled)
-                }
-                toggle(
-                    card,
-                    getString(R.string.kx11_dim_cluster_media_title),
-                    getString(R.string.kx11_dim_cluster_media_description),
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.clusterMediaEnabled(this),
-                ) { enabled ->
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.setClusterMediaEnabled(this, enabled)
-                    com.shilapi.xcertplay.hud.Kx11DimMediaBridge.settingChanged(this, enabled)
-                }
-                toggle(
-                    card,
-                    getString(R.string.kx11_headrest_navi_title),
-                    getString(R.string.kx11_headrest_navi_description),
-                    Kx11HeadrestAudioRoute.isEnabled(this),
-                ) { enabled ->
-                    val applied = Kx11HeadrestAudioRoute.setEnabled(this, enabled)
-                    if (!applied) {
-                        toast(getString(R.string.kx11_headrest_navi_unavailable))
-                        render()
-                    } else {
-                        markReconnectNeeded()
-                        render()
-                    }
-                }
-                toggle(
-                    card,
-                    getString(R.string.kx11_no_duck_music_title),
-                    getString(R.string.kx11_no_duck_music_description),
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
-                ) { enabled ->
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.setNoDuckMusicEnabled(this, enabled)
-                    markReconnectNeeded()
-                }
-                val kx11ClusterSyncChecked =
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.clusterFullNaviLayoutEnabled(this) ||
-                        AirPlayPersistence.loadClusterMapEnabled(this)
-                reconnectingToggle(
-                    card,
-                    getString(R.string.kx11_cluster_full_navi_title),
-                    getString(R.string.kx11_cluster_full_navi_description),
-                    kx11ClusterSyncChecked,
-                ) { enabled ->
-                    com.shilapi.xcertplay.hud.Kx11DimSettings.setClusterFullNaviLayoutEnabled(this, enabled)
-                    AirPlayPersistence.saveClusterMapEnabled(this, enabled)
-                    com.shilapi.xcertplay.hud.Kx11DimMenuController.settingChanged(this, enabled)
-                    render()
-                }
-                val themedClusterEnabled = Kx11ClusterThemeSettings.isEnabled(this)
-                reconnectingToggle(
-                    card,
-                    getString(R.string.kx11_themed_cluster_title),
-                    getString(R.string.kx11_themed_cluster_description),
-                    themedClusterEnabled,
-                ) { enabled ->
-                    Kx11ClusterThemeSettings.setEnabled(this, enabled)
-                    render()
-                }
-                if (themedClusterEnabled) {
-                    val themes = Kx11ClusterTheme.entries
-                    val current = Kx11ClusterThemeSettings.selectedTheme(this)
-                    choice(
-                        card,
-                        getString(R.string.kx11_themed_cluster_style_title),
-                        themes.map { getString(it.titleRes) },
-                        themes.indexOf(current).coerceAtLeast(0),
-                        reconnects = false,
-                    ) { index ->
-                        Kx11ClusterThemeSettings.setSelectedTheme(this, themes[index])
-                    }
-                }
-                toggle(
-                    card,
-                    getString(R.string.kx11_calibration_grid_title),
-                    getString(R.string.kx11_calibration_grid_description),
-                    Kx11ClusterThemeSettings.calibrationGridEnabled(this),
-                ) { enabled ->
-                    Kx11ClusterThemeSettings.setCalibrationGridEnabled(this, enabled)
-                }
-                card.addView(
-                    button(getString(R.string.kx11_cluster_lab_button), false) {
-                        showKx11ClusterProbeLabDialog()
-                    },
-                    matchButton(12, 56),
-                )
-            }
             toggle(
                 card,
                 getString(R.string.geely_hud_navigation),
@@ -7437,6 +7427,133 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private val READY get() = palette.success
     private val RIPPLE get() = palette.ripple
     private val FOCUS_RING get() = palette.focusRing
+
+    private fun kx11HubPage(content: LinearLayout) {
+        settingsPageTitle(content, getString(R.string.kx11_hub_title), getString(R.string.kx11_hub_summary))
+        section(content, getString(R.string.kx11_hub_section_title), R.drawable.ic_dp_dashboard) { card ->
+            toggle(
+                card,
+                getString(R.string.kx11_dim_navi_hud_title),
+                getString(R.string.kx11_dim_navi_hud_description),
+                com.shilapi.xcertplay.hud.Kx11DimSettings.naviHudEnabled(this),
+            ) { enabled ->
+                com.shilapi.xcertplay.hud.Kx11DimSettings.setNaviHudEnabled(this, enabled)
+                com.shilapi.xcertplay.hud.Kx11DimNaviBridge.settingChanged(this, enabled)
+            }
+            val initialProbeLabel = if (com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()) {
+                getString(R.string.kx11_traffic_light_probe_green)
+            } else {
+                getString(R.string.kx11_traffic_light_probe_btn)
+            }
+            val probeBtn = button(initialProbeLabel, false) {
+                if (com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()) {
+                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.cancelTrafficLightProbe()
+                } else {
+                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.probeTrafficLightCountdown(this) { running, remaining ->
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            kx11TrafficLightProbeButton?.text = when {
+                                !running -> getString(R.string.kx11_traffic_light_probe_btn)
+                                remaining > 0 -> getString(R.string.kx11_traffic_light_probe_running, remaining)
+                                else -> getString(R.string.kx11_traffic_light_probe_green)
+                            }
+                        }
+                    }
+                }
+            }
+            kx11TrafficLightProbeButton = probeBtn
+            card.addView(probeBtn, matchButton(12, 56))
+            card.addView(
+                label(getString(R.string.kx11_traffic_light_probe_description), 14, MUTED).apply {
+                    setPadding(0, dp(4), 0, dp(12))
+                },
+            )
+            toggle(
+                card,
+                getString(R.string.kx11_dim_cluster_media_title),
+                getString(R.string.kx11_dim_cluster_media_description),
+                com.shilapi.xcertplay.hud.Kx11DimSettings.clusterMediaEnabled(this),
+            ) { enabled ->
+                com.shilapi.xcertplay.hud.Kx11DimSettings.setClusterMediaEnabled(this, enabled)
+                com.shilapi.xcertplay.hud.Kx11DimMediaBridge.settingChanged(this, enabled)
+            }
+            toggle(
+                card,
+                getString(R.string.kx11_headrest_navi_title),
+                getString(R.string.kx11_headrest_navi_description),
+                Kx11HeadrestAudioRoute.isEnabled(this),
+            ) { enabled ->
+                val applied = Kx11HeadrestAudioRoute.setEnabled(this, enabled)
+                if (!applied) {
+                    toast(getString(R.string.kx11_headrest_navi_unavailable))
+                    render()
+                } else {
+                    markReconnectNeeded()
+                    render()
+                }
+            }
+            toggle(
+                card,
+                getString(R.string.kx11_no_duck_music_title),
+                getString(R.string.kx11_no_duck_music_description),
+                com.shilapi.xcertplay.hud.Kx11DimSettings.noDuckMusicEnabled(this),
+            ) { enabled ->
+                com.shilapi.xcertplay.hud.Kx11DimSettings.setNoDuckMusicEnabled(this, enabled)
+                markReconnectNeeded()
+            }
+            val kx11ClusterSyncChecked =
+                com.shilapi.xcertplay.hud.Kx11DimSettings.clusterFullNaviLayoutEnabled(this) ||
+                    AirPlayPersistence.loadClusterMapEnabled(this)
+            reconnectingToggle(
+                card,
+                getString(R.string.kx11_cluster_full_navi_title),
+                getString(R.string.kx11_cluster_full_navi_description),
+                kx11ClusterSyncChecked,
+            ) { enabled ->
+                com.shilapi.xcertplay.hud.Kx11DimSettings.setClusterFullNaviLayoutEnabled(this, enabled)
+                AirPlayPersistence.saveClusterMapEnabled(this, enabled)
+                com.shilapi.xcertplay.hud.Kx11DimMenuController.settingChanged(this, enabled)
+                render()
+            }
+            val themedClusterEnabled = Kx11ClusterThemeSettings.isEnabled(this)
+            reconnectingToggle(
+                card,
+                getString(R.string.kx11_themed_cluster_title),
+                getString(R.string.kx11_themed_cluster_description),
+                themedClusterEnabled,
+            ) { enabled ->
+                Kx11ClusterThemeSettings.setEnabled(this, enabled)
+                render()
+            }
+            if (themedClusterEnabled) {
+                val themes = Kx11ClusterTheme.entries
+                val current = Kx11ClusterThemeSettings.selectedTheme(this)
+                choice(
+                    card,
+                    getString(R.string.kx11_themed_cluster_style_title),
+                    themes.map { getString(it.titleRes) },
+                    themes.indexOf(current).coerceAtLeast(0),
+                    reconnects = false,
+                ) { index ->
+                    Kx11ClusterThemeSettings.setSelectedTheme(this, themes[index])
+                }
+            }
+            toggle(
+                card,
+                getString(R.string.kx11_calibration_grid_title),
+                getString(R.string.kx11_calibration_grid_description),
+                Kx11ClusterThemeSettings.calibrationGridEnabled(this),
+            ) { enabled ->
+                Kx11ClusterThemeSettings.setCalibrationGridEnabled(this, enabled)
+            }
+            card.addView(
+                button(getString(R.string.kx11_cluster_lab_button), false) {
+                    showKx11ClusterProbeLabDialog()
+                },
+                matchButton(12, 56),
+            )
+        }
+    }
 
     private fun showKx11ClusterProbeLabDialog() {
         val labSessionToken = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.beginLabSession()

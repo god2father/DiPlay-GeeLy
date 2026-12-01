@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.hud
 
 import android.os.Binder
+import android.os.Bundle
 import android.os.Parcel
 import com.shilapi.xcertplay.iap2.message.Iap2LaneGuidance
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
@@ -8,6 +9,7 @@ import java.io.ByteArrayOutputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,8 +24,11 @@ class Kx11DimNaviClientTest {
         val status: Int?,
         val turnId: Int?,
         val road: String?,
+        val hint: String?,
         val distNext: Int?,
         val distDest: Int?,
+        val naviInfo: String?,
+        val highwayExit: String?,
         val lanes: List<String>?,
         val etaSeconds: Int?,
     )
@@ -33,18 +38,25 @@ class Kx11DimNaviClientTest {
      * - Replicates `OnceExecute` wiping the server's `DimNaviInteraction.Builder` on every `updateETA`
      *   emission (moment=2).
      * - Replicates `mUpdateETA == data && mCheckDataTime <= 1` dropping duplicate-ETA emissions.
+     * - Replicates `updateExtensionInfo` (`TX=17`) and `updateTrafficLightInfo` (`TX=28`) independent
+     *   Fdbus emissions and validates comma-split array lengths matching server code.
      * - Asserts no forbidden status (`2`) or `notifyTurnByTurnEvent` transactions are ever sent.
      */
     private class FakeDimNaviServiceBinder : Binder() {
         val txHistory = mutableListOf<Int>()
         val emittedToQnx = mutableListOf<QnxEmittedPacket>()
         val statusHistory = mutableListOf<Int>()
+        val extensionRoadHistory = mutableListOf<String>()
+        val trafficLightHistory = mutableListOf<String>()
 
         private var curStatus: Int? = null
         private var curTurnId: Int? = null
         private var curRoad: String? = null
+        private var curHint: String? = null
         private var curDistNext: Int? = null
         private var curDistDest: Int? = null
+        private var curNaviInfo: String? = null
+        private var curHighwayExit: String? = null
         private var curLanes: List<String>? = null
         private var lastEta: Int? = null
 
@@ -60,7 +72,40 @@ class Kx11DimNaviClientTest {
                 Kx11DimNaviBinder.TX_UPDATE_NAVIGATION_TURN_ID -> curTurnId = data.readInt()
                 Kx11DimNaviBinder.TX_UPDATE_DISTANCE_TO_DESTINATION -> curDistDest = data.readInt()
                 Kx11DimNaviBinder.TX_UPDATE_DISTANCE_TO_NEXT_GUIDANCE -> curDistNext = data.readInt()
+                Kx11DimNaviBinder.TX_UPDATE_DISTANCE_TO_NEXT_GUIDANCE_HINT -> {
+                    curHint = data.readString()
+                    data.readInt()
+                }
                 Kx11DimNaviBinder.TX_UPDATE_NEXT_GUIDANCE_POINT_NAME -> curRoad = data.readString()
+                Kx11DimNaviBinder.TX_UPDATE_EXTENSION_INFO -> {
+                    val hasBundle = data.readInt()
+                    assertEquals(1, hasBundle)
+                    val bundle = Bundle.CREATOR.createFromParcel(data)
+                    if (bundle.getBoolean(Kx11DimNaviBinder.KEY_NAVI_SPEED_LIMIT_INFO_ROAD_HAS_DATA, false)) {
+                        extensionRoadHistory += bundle.getString(
+                            Kx11DimNaviBinder.KEY_NAVI_SPEED_LIMIT_INFO_ROAD_NAME_STRING,
+                            "",
+                        )
+                    }
+                }
+                Kx11DimNaviBinder.TX_UPDATE_HIGHWAY_EXIT_INFO -> {
+                    val raw = data.readString()!!
+                    val parts = raw.split(",")
+                    assertEquals("updateHighwayExitInfo expects 4 comma-separated fields", 4, parts.size)
+                    curHighwayExit = raw
+                }
+                Kx11DimNaviBinder.TX_UPDATE_NAVI_INFO -> {
+                    val raw = data.readString()!!
+                    val parts = raw.split(",")
+                    assertEquals("updateNaviInfo expects 6 comma-separated fields", 6, parts.size)
+                    curNaviInfo = raw
+                }
+                Kx11DimNaviBinder.TX_UPDATE_TRAFFIC_LIGHT_INFO -> {
+                    val raw = data.readString()!!
+                    val parts = raw.split(",")
+                    assertEquals("updateTrafficLightInfo expects 4 comma-separated fields", 4, parts.size)
+                    trafficLightHistory += raw
+                }
                 Kx11DimNaviBinder.TX_UPDATE_LANE_INFO -> {
                     curLanes = data.createStringArray()?.toList()
                     // consume typed Bitmap array (expected null)
@@ -75,8 +120,11 @@ class Kx11DimNaviClientTest {
                             status = curStatus,
                             turnId = curTurnId,
                             road = curRoad,
+                            hint = curHint,
                             distNext = curDistNext,
                             distDest = curDistDest,
+                            naviInfo = curNaviInfo,
+                            highwayExit = curHighwayExit,
                             lanes = curLanes,
                             etaSeconds = eta,
                         )
@@ -84,8 +132,11 @@ class Kx11DimNaviClientTest {
                         curStatus = null
                         curTurnId = null
                         curRoad = null
+                        curHint = null
                         curDistNext = null
                         curDistDest = null
+                        curNaviInfo = null
+                        curHighwayExit = null
                         curLanes = null
                     }
                 }
@@ -148,9 +199,6 @@ class Kx11DimNaviClientTest {
         assertEquals(600, first.etaSeconds)
 
         // 2. Second update 1s later: distance drops to 240m while ETA stays 600s!
-        // Because server wiped Builder on first emission and drops duplicate ETA=600, publisher must:
-        // - replay ALL fields (turnId, road, distNext, distDest, lanes)
-        // - perturb ETA (600 xor 1 = 601) so FakeDimNaviServiceBinder emits to QNX!
         clock.advanceBy(1_000L)
         publisher.onFrame(routeFrame(state = 1, distNext = 240, distDest = 4140, etaSec = 600, maneuverId = 1))
         clock.advanceBy(200L)
@@ -190,6 +238,140 @@ class Kx11DimNaviClientTest {
         assertEquals(Kx11DimNaviBinder.STATUS_UNNAVI, fakeService.statusHistory.last())
         assertFalse(fakeService.statusHistory.contains(2))
         assertTrue(fakeService.statusHistory.all { it == 0 || it == 1 })
+    }
+
+    @Test
+    fun emitsDetailedNavigationFieldsAndRespectsLaneGuidanceShowing() {
+        val fakeService = FakeDimNaviServiceBinder()
+        val clock = FakeScheduler()
+        val publisher = Kx11DimNaviPublisher(
+            binderProvider = { fakeService },
+            scheduleDelayed = clock::schedule,
+            cancelScheduled = clock::cancel,
+            elapsedRealtimeMs = { clock.nowMs },
+            nanoTime = { clock.nowMs * 1_000_000L },
+        )
+
+        publisher.onFrame(
+            maneuverFrame(
+                id = 10,
+                type = 7,
+                road = "G42, Airport Expy",
+                description = "Take Exit 12B toward Airport",
+                exitInfo = "12B",
+            ),
+        )
+        publisher.onFrame(
+            routeFrame(
+                state = 1,
+                distNext = 800,
+                distDest = 15200,
+                etaSec = 900,
+                maneuverId = 10,
+                currentRoad = "Outer Ring Rd",
+                destinationName = "Pudong, T2",
+                laneGuidanceShowing = true,
+            ),
+        )
+        publisher.onFrame(laneFrameSingleRightHighlight())
+        clock.advanceBy(200L)
+
+        assertEquals(1, fakeService.emittedToQnx.size)
+        val first = fakeService.emittedToQnx[0]
+        assertEquals("Take Exit 12B toward Airport", first.hint)
+        assertEquals("0,0,15200,900,Pudong  T2,0", first.naviInfo)
+        assertEquals("12B,G42  Airport Expy,800,-999", first.highwayExit)
+        assertEquals(listOf("0,33"), first.lanes)
+        assertEquals(listOf("Outer Ring Rd"), fakeService.extensionRoadHistory)
+
+        // TX=17 (updateExtensionInfo) must precede TX=1 (notifyNavigationStatus) so server's
+        // mHandler.removeMessages(1) cannot cancel STATUS_SUCCEED.
+        val extIdx = fakeService.txHistory.indexOf(Kx11DimNaviBinder.TX_UPDATE_EXTENSION_INFO)
+        val statusIdx = fakeService.txHistory.indexOf(Kx11DimNaviBinder.TX_NOTIFY_NAVIGATION_STATUS)
+        assertTrue("TX=17 must run before TX=1", extIdx in 0 until statusIdx)
+
+        // When iPhone sets LaneGuidanceShowing=0 while keeping the same currentRoad, lanes clear
+        // immediately and TX=17 is not redundantly re-sent.
+        clock.advanceBy(1_000L)
+        publisher.onFrame(
+            routeFrame(
+                state = 1,
+                distNext = 500,
+                distDest = 14900,
+                etaSec = 880,
+                maneuverId = 10,
+                currentRoad = "Outer Ring Rd",
+                destinationName = "Pudong, T2",
+                laneGuidanceShowing = false,
+            ),
+        )
+        clock.advanceBy(200L)
+
+        assertEquals(2, fakeService.emittedToQnx.size)
+        assertNull(fakeService.emittedToQnx[1].lanes)
+        assertEquals(listOf("Outer Ring Rd"), fakeService.extensionRoadHistory)
+    }
+
+    @Test
+    fun trafficLightProbeRunsFullCountdownAndClearsWithLightsLoss() {
+        val fakeService = FakeDimNaviServiceBinder()
+        val clock = FakeScheduler()
+        val states = mutableListOf<Pair<Boolean, Int>>()
+        val probe = Kx11TrafficLightProbe(
+            binderProvider = { fakeService },
+            scheduleDelayed = clock::schedule,
+            cancelScheduled = clock::cancel,
+            onStateChanged = { running, rem -> states += running to rem },
+        )
+
+        probe.start(durationSeconds = 5)
+        assertTrue(probe.isRunning())
+        assertEquals(listOf("2,1,5,8"), fakeService.trafficLightHistory)
+
+        // Advance 5 seconds: 4 (RED_COUNTDOWN), 3..1 (TURN_GREEN_SOON), 0 (START_ENTER_GREEN)
+        clock.advanceBy(5_000L)
+        assertTrue(probe.isRunning())
+        assertEquals(
+            listOf(
+                "2,1,5,8",
+                "2,1,4,8",
+                "3,1,3,8",
+                "3,1,2,8",
+                "3,1,1,8",
+                "4,0,0,8",
+            ),
+            fakeService.trafficLightHistory,
+        )
+
+        // After 2s green hold, probe automatically sends LIGHTS_LOSS(7) and stops.
+        clock.advanceBy(Kx11TrafficLightProbe.GREEN_HOLD_MS)
+        assertFalse(probe.isRunning())
+        assertEquals("7,0,0,0", fakeService.trafficLightHistory.last())
+        assertEquals(false to 0, states.last())
+    }
+
+    @Test
+    fun cancellingTrafficLightProbeEmitsLightsLossImmediately() {
+        val fakeService = FakeDimNaviServiceBinder()
+        val clock = FakeScheduler()
+        val probe = Kx11TrafficLightProbe(
+            binderProvider = { fakeService },
+            scheduleDelayed = clock::schedule,
+            cancelScheduled = clock::cancel,
+        )
+
+        probe.start(durationSeconds = 15)
+        clock.advanceBy(1_000L)
+        assertEquals(listOf("2,1,15,8", "2,1,14,8"), fakeService.trafficLightHistory)
+
+        probe.cancel()
+        assertFalse(probe.isRunning())
+        assertEquals("7,0,0,0", fakeService.trafficLightHistory.last())
+
+        // No further emissions after cancel
+        val countAfterCancel = fakeService.trafficLightHistory.size
+        clock.advanceBy(20_000L)
+        assertEquals(countAfterCancel, fakeService.trafficLightHistory.size)
     }
 
     @Test
@@ -246,25 +428,58 @@ class Kx11DimNaviClientTest {
         assertEquals(listOf(true, false), activeEvents)
     }
 
-    private fun maneuverFrame(id: Int, type: Int, road: String): Iap2Frame = Iap2Frame(
-        messageId = BydHudRouteState.ROUTE_GUIDANCE_MANEUVER_UPDATE,
-        payload = tlvs(
+    private fun maneuverFrame(
+        id: Int,
+        type: Int,
+        road: String,
+        description: String? = null,
+        exitInfo: String? = null,
+    ): Iap2Frame {
+        val parts = mutableListOf(
             tlv(0x01, (id ushr 8) and 0xff, id and 0xff),
             tlv(0x03, type),
             tlvBytes(0x04, (road + "\u0000").toByteArray(Charsets.UTF_8)),
             tlv(0x08, 0),
-        ),
-    )
+        )
+        if (description != null) {
+            parts += tlvBytes(0x02, (description + "\u0000").toByteArray(Charsets.UTF_8))
+        }
+        if (exitInfo != null) {
+            parts += tlvBytes(0x0d, (exitInfo + "\u0000").toByteArray(Charsets.UTF_8))
+        }
+        return Iap2Frame(
+            messageId = BydHudRouteState.ROUTE_GUIDANCE_MANEUVER_UPDATE,
+            payload = tlvs(*parts.toTypedArray()),
+        )
+    }
 
-    private fun routeFrame(state: Int, distNext: Int, distDest: Int, etaSec: Int, maneuverId: Int?): Iap2Frame {
+    private fun routeFrame(
+        state: Int,
+        distNext: Int,
+        distDest: Int,
+        etaSec: Int,
+        maneuverId: Int?,
+        currentRoad: String? = null,
+        destinationName: String? = null,
+        laneGuidanceShowing: Boolean? = null,
+    ): Iap2Frame {
         val parts = mutableListOf(
             tlv(0x01, state),
             tlvU64(0x06, etaSec.toLong()),
             tlvU32(0x07, distDest),
             tlvU32(0x0a, distNext),
         )
+        if (currentRoad != null) {
+            parts += tlvBytes(0x03, (currentRoad + "\u0000").toByteArray(Charsets.UTF_8))
+        }
+        if (destinationName != null) {
+            parts += tlvBytes(0x04, (destinationName + "\u0000").toByteArray(Charsets.UTF_8))
+        }
         if (maneuverId != null) {
             parts += tlv(0x0d, (maneuverId ushr 8) and 0xff, maneuverId and 0xff)
+        }
+        if (laneGuidanceShowing != null) {
+            parts += tlv(0x12, if (laneGuidanceShowing) 1 else 0)
         }
         return Iap2Frame(BydHudRouteState.ROUTE_GUIDANCE_UPDATE, tlvs(*parts.toTypedArray()))
     }

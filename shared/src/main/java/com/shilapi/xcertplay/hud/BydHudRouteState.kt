@@ -20,6 +20,11 @@ internal data class BydAppleManeuver(
     val remainingSeconds: Long? = null,
     val remainingMeters: Long? = null,
     val arrivalEpochSeconds: Long? = null,
+    val currentRoad: String = "",
+    val destinationName: String = "",
+    val instruction: String = "",
+    val exitInfo: String = "",
+    val laneGuidanceShowing: Boolean? = null,
 )
 
 internal enum class BydHudRouteChange {
@@ -43,13 +48,21 @@ internal class BydHudRouteState(
     private val keepAcrossNoRoute: Boolean = false,
     private val noRouteHideNs: Long = NO_ROUTE_HIDE_NS,
 ) {
-    private data class Maneuver(val type: Int, val drivingSide: Int, val afterRoad: String)
+    private data class Maneuver(
+        val type: Int,
+        val drivingSide: Int,
+        val afterRoad: String,
+        val description: String = "",
+        val exitInfo: String = "",
+    )
 
     private val maneuvers = mutableMapOf<Int, Maneuver>()
     private var routeActive = false
     private var activeIndex = -1
     private var distanceMeters = 0
     private var currentRoad = ""
+    private var destinationName = ""
+    private var laneGuidanceShowing: Boolean? = null
     private var arrivalEpochSeconds: Long? = null
     private var remainingSeconds: Long? = null
     private var remainingMeters: Long? = null
@@ -84,8 +97,18 @@ internal class BydHudRouteState(
     fun currentApple(): BydAppleManeuver? {
         val maneuver = activeManeuver() ?: return null
         return BydAppleManeuver(
-            distanceMeters, maneuver.type, maneuver.drivingSide,
-            roadFor(maneuver), remainingSeconds, remainingMeters, arrivalEpochSeconds,
+            distanceMeters = distanceMeters,
+            type = maneuver.type,
+            drivingSide = maneuver.drivingSide,
+            road = roadFor(maneuver),
+            remainingSeconds = remainingSeconds,
+            remainingMeters = remainingMeters,
+            arrivalEpochSeconds = arrivalEpochSeconds,
+            currentRoad = currentRoad,
+            destinationName = destinationName,
+            instruction = maneuver.description,
+            exitInfo = maneuver.exitInfo,
+            laneGuidanceShowing = laneGuidanceShowing,
         )
     }
 
@@ -95,6 +118,8 @@ internal class BydHudRouteState(
         activeIndex = -1
         distanceMeters = 0
         currentRoad = ""
+        destinationName = ""
+        laneGuidanceShowing = null
         arrivalEpochSeconds = null
         remainingSeconds = null
         remainingMeters = null
@@ -155,6 +180,7 @@ internal class BydHudRouteState(
             when {
                 type == 0x01 && valueLength >= 1 -> state = data[value].toInt() and 0xff
                 type == 0x03 -> currentRoad = utf8(data, value, valueLength)
+                type == 0x04 -> destinationName = utf8(data, value, valueLength)
                 type == 0x05 && valueLength >= 8 -> arrivalEpochSeconds = u64(data, value).takeIf { it > 0 }
                 type == 0x06 && valueLength >= 8 -> remainingSeconds = u64(data, value).takeIf { it >= 0 }
                 type == 0x07 && valueLength >= 4 -> remainingMeters = u32(data, value)
@@ -165,6 +191,7 @@ internal class BydHudRouteState(
                     listPresent = true
                     if (valueLength >= 2) firstManeuver = u16(data, value)
                 }
+                type == 0x12 && valueLength >= 1 -> laneGuidanceShowing = data[value] != 0.toByte()
             }
         }
 
@@ -195,15 +222,21 @@ internal class BydHudRouteState(
         var type: Int? = null
         var drivingSide = 0
         var afterRoad = ""
+        var description = ""
+        var exitInfo = ""
         forEachTlv(data) { id, value, valueLength ->
             when {
                 id == 0x01 && valueLength >= 2 -> index = u16(data, value)
+                id == 0x02 -> description = utf8(data, value, valueLength)
                 id == 0x03 && valueLength >= 1 -> type = data[value].toInt() and 0xff
                 id == 0x04 -> afterRoad = utf8(data, value, valueLength)
                 id == 0x08 && valueLength >= 1 -> drivingSide = data[value].toInt() and 0xff
+                id == 0x0d -> exitInfo = utf8(data, value, valueLength)
             }
         }
-        if (index != null && type != null) maneuvers[index!!] = Maneuver(type!!, drivingSide, afterRoad)
+        if (index != null && type != null) {
+            maneuvers[index!!] = Maneuver(type!!, drivingSide, afterRoad, description, exitInfo)
+        }
         return if (current() != null) BydHudRouteChange.GUIDANCE else BydHudRouteChange.NONE
     }
 
