@@ -84,6 +84,8 @@ jobs:
             --tests "com.shilapi.xcertplay.hud.Kx11DimNaviClientTest" \
             --tests "com.shilapi.xcertplay.hud.Kx11DimMediaClientTest" \
             --tests "com.shilapi.xcertplay.hud.Kx11DimMenuControllerTest" \
+            --tests "com.shilapi.xcertplay.airplay.RtpAudioReorderBufferTest" \
+            --tests "com.shilapi.xcertplay.media.MediaAudioBufferTest" \
             --tests "com.shilapi.xcertplay.media.NavigationPromptFocusTest" \
             --tests "com.shilapi.xcertplay.media.AudioFocusPermanentLossTest" \
             --tests "com.shilapi.xcertplay.media.AudioRebufferCapacityTest" \

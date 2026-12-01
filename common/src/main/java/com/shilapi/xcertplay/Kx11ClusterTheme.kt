@@ -26,6 +26,7 @@ internal object Kx11ClusterThemeSettings {
     private const val PREFS_NAME = "diplay_kx11_dim"
     private const val KEY_THEME_CLUSTER_ENABLED = "kx11_themed_cluster_enabled"
     private const val KEY_THEME_ID = "kx11_themed_cluster_id"
+    private const val KEY_CALIBRATION_GRID_ENABLED = "kx11_cluster_calibration_grid"
 
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -51,6 +52,17 @@ internal object Kx11ClusterThemeSettings {
 
     fun setSelectedTheme(context: Context, theme: Kx11ClusterTheme) {
         prefs(context).edit().putString(KEY_THEME_ID, theme.id).apply()
+        notifyListeners()
+    }
+
+    /** Temporary debug toggle: 1920x720 pixel calibration grid overlay on Display 4 (off by default). */
+    fun calibrationGridEnabled(context: Context, model: String = Build.MODEL ?: ""): Boolean {
+        if (!isSupported(model)) return false
+        return prefs(context).getBoolean(KEY_CALIBRATION_GRID_ENABLED, false)
+    }
+
+    fun setCalibrationGridEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CALIBRATION_GRID_ENABLED, enabled).apply()
         notifyListeners()
     }
 

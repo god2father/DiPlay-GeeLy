@@ -1,4 +1,4 @@
-﻿package com.shilapi.xcertplay
+package com.shilapi.xcertplay
 
 import android.app.AlertDialog
 import android.Manifest
@@ -1480,6 +1480,14 @@ open class CarPlayHostActivity : ComponentActivity() {
             if (kx11Themed) {
                 presentation.setKx11NavigationActive(kx11NaviActive)
                 com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowShown(this, presentation.dimWindowToken)
+                com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnOwnershipLostListener {
+                    runOnUiThread {
+                        if (!isDestroyed && clusterPresentation === presentation) {
+                            appendLog("Cluster map: OEM navigation took focus; hiding Display 4")
+                            presentation.setMapVisible(false)
+                        }
+                    }
+                }
             }
             applyClusterTurnOverlay()
             Log.i(ClusterMapPresentation.TAG, "cluster presentation shown display=${display.displayId} name=${display.name}")
@@ -1604,6 +1612,8 @@ open class CarPlayHostActivity : ComponentActivity() {
         activeAirPlaySession = null
         mainHandler.removeCallbacks(releaseIdleCluster)
         clusterReleasedWhileIdle = false
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnOwnershipLostListener(null)
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.abandonNavigationFocus(this)
         if (CarPlayBackgroundSession.isOwner(this)) {
             com.shilapi.xcertplay.hud.Kx11DimMenuController.onNaviActiveChanged(this, false)
             com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clear()

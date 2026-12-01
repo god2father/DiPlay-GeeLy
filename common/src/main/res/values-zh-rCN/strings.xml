@@ -1032,6 +1032,10 @@
     <string name="kx11_theme_porsche_911">保时捷 911 经典炮筒（竞速黄针）</string>
     <string name="kx11_theme_rolls_royce">劳斯莱斯 动力储备（反向储备表）</string>
     <string name="kx11_theme_saab_night_panel">萨博 Night Panel 暗夜战机（高转自动唤醒）</string>
+    <string name="kx11_calibration_grid_title">显示 1920×720 仪表校准网格</string>
+    <string name="kx11_calibration_grid_description">在 4 号仪表屏叠加 100px 坐标网格与 4 个半透明 QNX 禁区框，用于实车 1 分钟拍照精确校准安全区。</string>
+    <string name="kx11_cluster_lab_button">仪表切屏与车况自检（KX11 实验室）</string>
+    <string name="kx11_cluster_lab_title">KX11_A2 仪表切屏与车况诊断</string>
     <string name="kx11_wake_guard_channel">休眠唤醒自启守护</string>
     <string name="kx11_wake_guard_running">已就绪：休眠唤醒后自动开启热点并启动 DiPlay</string>
 </resources>

@@ -92,21 +92,39 @@ class AudioStream(
         // When the head unit opens its 360° camera, default-priority audio threads wait behind it (#737).
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         val stats = StreamReceiveStats("audio type=$streamType", onDiagnostic)
+        val reorder = if (streamType == REALTIME_MEDIA_STREAM_TYPE) RtpAudioReorderBuffer() else null
         val buffer = ByteArray(DATAGRAM_BYTES)
+        var lastTimeout = 0
+        fun deliver(rtp: ByteArray, sample: Int) {
+            if (!started) {
+                started = true
+                listener.onStarted(sample)
+            }
+            listener.onRtp(rtp, sample)
+        }
         try {
             while (!closed.get()) {
+                val desiredTimeout = if (reorder?.hasPending() == true) REORDER_POLL_TIMEOUT_MS else 0
+                if (desiredTimeout != lastTimeout) {
+                    runCatching { socket.soTimeout = desiredTimeout }
+                    lastTimeout = desiredTimeout
+                }
                 val packet = DatagramPacket(buffer, buffer.size)
                 try {
                     stats.reading()
                     socket.receive(packet)
+                } catch (_: java.net.SocketTimeoutException) {
+                    reorder?.drainExpired(System.nanoTime(), ::deliver)
+                    continue
                 } catch (_: Exception) {
                     if (closed.get()) return else continue
                 }
+                val seq = if (packet.length >= RTP_HEADER_LEN) {
+                    ((buffer[2].toInt() and 0xff) shl 8) or (buffer[3].toInt() and 0xff)
+                } else null
                 stats.received(
                     size = packet.length,
-                    sequence = if (packet.length >= RTP_HEADER_LEN) {
-                        ((buffer[2].toInt() and 0xff) shl 8) or (buffer[3].toInt() and 0xff)
-                    } else null,
+                    sequence = seq,
                     timestamp = if (packet.length >= RTP_HEADER_LEN) readU32Be(buffer, 4) else null,
                 )
                 val wire = packet.data.copyOf(packet.length)
@@ -168,14 +186,22 @@ class AudioStream(
                     )
                 }
                 listener.onPacket(wire, rtp, sample, null)
-                if (!started) {
-                    started = true
-                    listener.onStarted(sample)
+                if (reorder != null && seq != null) {
+                    reorder.push(seq, rtp, sample, System.nanoTime(), ::deliver)
+                } else {
+                    deliver(rtp, sample)
                 }
-                listener.onRtp(rtp, sample)
                 stats.processed()
             }
-        } finally { stats.flush(ended = true) }
+        } finally {
+            if (reorder != null && (reorder.reorderedPackets > 0L || reorder.duplicatesDropped > 0L)) {
+                onDiagnostic(
+                    "Audio reorder stats type=$streamType reordered=${reorder.reorderedPackets} " +
+                        "duplicatesDropped=${reorder.duplicatesDropped} gapFlushes=${reorder.gapFlushes}",
+                )
+            }
+            stats.flush(ended = true)
+        }
     }
 
     private fun runControl(socket: DatagramSocket) {
@@ -207,6 +233,8 @@ class AudioStream(
 
     private companion object {
         const val TAG = "xcertplay-usb"
+        const val REALTIME_MEDIA_STREAM_TYPE = 102
+        const val REORDER_POLL_TIMEOUT_MS = 20
         const val DATAGRAM_BYTES = 4_096
         const val AUDIO_RECEIVE_BUFFER_BYTES = 512 * 1024
         const val RTP_HEADER_LEN = 12

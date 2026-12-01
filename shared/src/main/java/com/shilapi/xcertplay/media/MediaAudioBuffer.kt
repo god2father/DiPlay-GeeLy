@@ -34,8 +34,10 @@ object MediaAudioBuffer {
         )
         if (!isMedia) return lowLatency
         val bytesPerSecond = sampleRate.toLong() * channels.coerceIn(1, 2) * 2
-        val start = (bytesPerSecond * sanitize(mediaMillis) / 1000).toInt()
-        val capacity = (bytesPerSecond * (sanitize(mediaMillis) + HEADROOM_MILLIS) / 1000).toInt()
+        val sanitized = sanitize(mediaMillis)
+        val headroomMillis = if (sanitized >= MOST_STABLE_MILLIS) 500 else HEADROOM_MILLIS
+        val start = (bytesPerSecond * sanitized / 1000).toInt()
+        val capacity = (bytesPerSecond * (sanitized + headroomMillis) / 1000).toInt()
         return Plan(
             trackBufferBytes = maxOf(capacity, lowLatency.trackBufferBytes),
             startBytes = maxOf(start, lowLatency.startBytes),

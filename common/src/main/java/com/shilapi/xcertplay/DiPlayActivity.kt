@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-License-Identifier: AGPL-3.0-only
 // UI copy and visual language adapted from DiAuto. See docs/THIRD_PARTY_NOTICES.md.
 package com.shilapi.xcertplay
 
@@ -2347,6 +2347,20 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                         Kx11ClusterThemeSettings.setSelectedTheme(this, themes[index])
                     }
                 }
+                toggle(
+                    card,
+                    getString(R.string.kx11_calibration_grid_title),
+                    getString(R.string.kx11_calibration_grid_description),
+                    Kx11ClusterThemeSettings.calibrationGridEnabled(this),
+                ) { enabled ->
+                    Kx11ClusterThemeSettings.setCalibrationGridEnabled(this, enabled)
+                }
+                card.addView(
+                    button(getString(R.string.kx11_cluster_lab_button), false) {
+                        showKx11ClusterProbeLabDialog()
+                    },
+                    matchButton(12, 56),
+                )
             }
             toggle(
                 card,
@@ -7423,6 +7437,64 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private val READY get() = palette.success
     private val RIPPLE get() = palette.ripple
     private val FOCUS_RING get() = palette.focusRing
+
+    private fun showKx11ClusterProbeLabDialog() {
+        val dialogCtx = appDialogContext()
+        val body = column().apply { setPadding(dp(20), dp(12), dp(20), dp(12)) }
+        val output = TextView(dialogCtx).apply {
+            text = "点击下方按钮按顺序验证方案 1 / 2 / 3 或车况转速自检（结果自动写入 App 私有日志，不受系统 ERROR 日志过滤影响）。"
+            textSize = 13f
+            setTextColor(TEXT)
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(BUTTON, BORDER)
+        }
+        fun appendResult(line: String) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                output.text = "${output.text}\n\n$line"
+            }
+        }
+        body.addView(button("测试 3A（方案 1）：申请导航焦点 + Cluster Activity", false) {
+            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.requestNavigationFocus(
+                this,
+                onGranted = { appendResult("[Plan 1] 导航焦点已授予 (onAppFocusOwnershipGranted)") },
+                onLost = { appendResult("[Plan 1] 导航焦点被原厂回收 (onAppFocusOwnershipLost)") },
+            )
+            appendResult(res)
+        }, matchButton(0, 52))
+        body.addView(button("测试 3B（方案 2）：AdaptAPI 常量枚举与全模式探测", false) {
+            appendResult("[Plan 2] 正在连接 AdaptAPI 并枚举模式常量...")
+            com.shilapi.xcertplay.hud.Kx11DimMenuController.probeAllModes(this) { report ->
+                appendResult(report)
+            }
+        }, matchButton(8, 52))
+        body.addView(button("测试 3C（方案 3）：直接投递 Activity 到 Display 4", false) {
+            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.launchClusterActivityOnDisplay4(this)
+            appendResult(res)
+        }, matchButton(8, 52))
+        body.addView(button("阶段 2 车况自检：档位 + 5秒转速订阅 + VENDOR + ISensor", false) {
+            appendResult("[Telemetry] 正在订阅 0x11600305（5秒）并扫描 VHAL/ISensor，此时可挂 P 档轻踩油门至 2000rpm...")
+            Kx11TelemetryDiagnostics.runFullProbe(this) { report ->
+                appendResult(report)
+            }
+        }, matchButton(8, 52))
+        body.addView(button("全屏拓扑探测：核验 Display 1 (800×480 HUD) 与 Display 3/4", false) {
+            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.probeAllDisplays(this)
+            appendResult(res)
+        }, matchButton(8, 52))
+        body.addView(output, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = dp(12) })
+
+        appDialogBuilder()
+            .setTitle(getString(R.string.kx11_cluster_lab_title))
+            .setView(ScrollView(dialogCtx).apply { addView(body) })
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
 
     companion object {
         private fun alignedTextCentreY(

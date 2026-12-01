@@ -1075,6 +1075,10 @@
     <string name="kx11_theme_porsche_911">Porsche 911 Classic Pods (Racing Yellow)</string>
     <string name="kx11_theme_rolls_royce">Rolls-Royce Power Reserve</string>
     <string name="kx11_theme_saab_night_panel">Saab 9-5 Night Panel (Auto-Wake &gt;4500 RPM)</string>
+    <string name="kx11_calibration_grid_title">Show 1920x720 cluster calibration grid</string>
+    <string name="kx11_calibration_grid_description">Overlay a 100 px coordinate grid and 4 semi-transparent QNX safe-area boxes on Display 4 for 1-minute photo calibration.</string>
+    <string name="kx11_cluster_lab_button">Cluster switching &amp; telemetry probe (KX11 Lab)</string>
+    <string name="kx11_cluster_lab_title">KX11_A2 Cluster &amp; Telemetry Lab</string>
     <string name="kx11_wake_guard_channel">Startup wake guard</string>
     <string name="kx11_wake_guard_running">Ready to auto-start CarPlay after sleep wake-up</string>
 </resources>

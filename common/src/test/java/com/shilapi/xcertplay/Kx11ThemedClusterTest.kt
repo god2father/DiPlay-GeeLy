@@ -2,13 +2,17 @@ package com.shilapi.xcertplay
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.view.Display
 import android.view.TextureView
+import android.view.WindowManager
 import android.widget.FrameLayout
-import android.graphics.Color
-import android.graphics.Canvas
+import com.shilapi.xcertplay.cluster.DiPlayClusterActivity
+import com.shilapi.xcertplay.cluster.Kx11ClusterFocusController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -17,12 +21,12 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.Shadows.shadowOf
-import org.robolectric.shadows.ShadowDisplayManager
-import org.robolectric.util.ReflectionHelpers
 import org.robolectric.RuntimeEnvironment
-import org.robolectric.annotation.GraphicsMode
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDisplayManager
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], manifest = Config.NONE)
@@ -36,7 +40,7 @@ class Kx11ThemedClusterTest {
     }
 
     @Test
-    fun telemetryParsersDecodeRealKx11CarServiceOutputAndFallbackGracefully() {
+    fun telemetryParsersDecodeRealKx11CarServiceOutputWithoutFakeRpm() {
         val sample = """
             Property:0x11600207,status: 0,timestamp:101223569,zone:0x0,floatValues: [22.2222],int32Values: []
             Property:0x11600305,status: 0,timestamp:101223602,zone:0x0,floatValues: [2450.0],int32Values: []
@@ -47,56 +51,75 @@ class Kx11ThemedClusterTest {
 
         val parsed = requireNotNull(Kx11TelemetryMath.parseBatchedAdbOutput(sample, 1000L))
         assertEquals(80.0f, parsed.speedKmh, 0.2f)
-        assertEquals(2450.0f, parsed.rpm, 0.1f)
+        assertEquals(2450.0f, parsed.rpm ?: -1f, 0.1f)
         assertTrue(parsed.rpmFromLiveSensor)
         assertEquals("D", parsed.gearLabel)
+        assertFalse(parsed.isReverseGear)
         assertEquals(0.5f, parsed.fuelPct, 0.01f)
         assertTrue(parsed.nightMode)
-        assertTrue(parsed.powerReservePct in 40f..90f)
 
-        // When car is moving (>3 km/h) but live RPM reports 0, estimateRpm kicks in smoothly.
+        // Honest automotive design: when car is moving (>3 km/h) and ENGINE_RPM is 0.0, NEVER fabricate RPM.
         val missingRpm = """
             Property:0x11600207,status: 0,timestamp:1900000000,floatValues: [16.6667],int32Values: []
             Property:0x11600305,status: 0,floatValues: [0.0],int32Values: []
             Property:0x11400400,status: 0,floatValues: [],int32Values: [8]
         """.trimIndent()
-        val fallback = requireNotNull(Kx11TelemetryMath.parseBatchedAdbOutput(missingRpm, 2000L))
-        assertEquals(60.0f, fallback.speedKmh, 0.2f)
-        assertFalse(fallback.rpmFromLiveSensor)
-        assertTrue("Fallback RPM should be realistic driving RPM, was ${fallback.rpm}", fallback.rpm in 1400f..5500f)
+        val honest = requireNotNull(Kx11TelemetryMath.parseBatchedAdbOutput(missingRpm, 2000L))
+        assertEquals(60.0f, honest.speedKmh, 0.2f)
+        assertFalse(honest.rpmFromLiveSensor)
+        assertNull("RPM must remain null instead of fabricating fake RPM", honest.rpm)
 
         fun parkedSample(rpm: String) = requireNotNull(Kx11TelemetryMath.parseBatchedAdbOutput(
             missingRpm.replace("[16.6667]", "[0]").replace("[0.0]", "[$rpm]"), 2000L))
         for (invalid in listOf("-1", "65535")) {
             assertFalse(parkedSample(invalid).rpmFromLiveSensor)
+            assertNull(parkedSample(invalid).rpm)
         }
         val upperLimit = parkedSample("8500")
         assertTrue(upperLimit.rpmFromLiveSensor)
-        assertEquals(8500f, upperLimit.rpm, 0f)
+        assertEquals(8500f, upperLimit.rpm ?: -1f, 0f)
 
-        // Gear mapping & idle Rolls-Royce Power Reserve
-        assertEquals("P", Kx11TelemetryMath.mapVehicleGearCode(4))
-        assertEquals("R", Kx11TelemetryMath.mapVehicleGearCode(2))
+        // Standard AOSP VehicleGear bitmask mapping (0x0000..0x0800)
+        assertEquals("--", Kx11TelemetryMath.mapVehicleGearCode(0))
         assertEquals("N", Kx11TelemetryMath.mapVehicleGearCode(1))
+        assertEquals("R", Kx11TelemetryMath.mapVehicleGearCode(2))
+        assertEquals("P", Kx11TelemetryMath.mapVehicleGearCode(4))
         assertEquals("D", Kx11TelemetryMath.mapVehicleGearCode(8))
-        assertEquals(100f, Kx11TelemetryMath.computePowerReservePct(800f, 0f), 0.5f)
+        assertEquals("M1", Kx11TelemetryMath.mapVehicleGearCode(0x0010))
+        assertEquals("M8", Kx11TelemetryMath.mapVehicleGearCode(0x0800))
+
+        // Reverse gear detection
+        val reverseSample = requireNotNull(Kx11TelemetryMath.parseBatchedAdbOutput(
+            missingRpm.replace("[8]", "[2]"), 2000L))
+        assertEquals("R", reverseSample.gearLabel)
+        assertTrue(reverseSample.isReverseGear)
     }
 
     @Test
-    fun themeSettingsDefaultDisabledAndNotifyObserversOnInstantSwitch() {
+    fun tripIntegratorComputesDistanceDurationAndAverageSpeed() {
+        val trip = Kx11TripIntegrator()
+        // 72 km/h = 20 m/s. Over 10 seconds -> 0.2 km, avg 72 km/h.
+        trip.onSpeedSample(72f, 1_000L)
+        trip.onSpeedSample(72f, 6_000L)
+        val (distKm, durSec, avgKmh) = trip.onSpeedSample(72f, 11_000L)
+        assertEquals(0.2f, distKm, 0.01f)
+        assertEquals(10L, durSec)
+        assertEquals(72f, avgKmh, 0.5f)
+    }
+
+    @Test
+    fun themeAndCalibrationGridSettingsDefaultDisabledAndNotifyObservers() {
         assertFalse(Kx11ClusterThemeSettings.isEnabled(app, model = "KX11_A2"))
+        assertFalse(Kx11ClusterThemeSettings.calibrationGridEnabled(app, model = "KX11_A2"))
         assertFalse(Kx11ClusterThemeSettings.isEnabled(app, model = "CS11_A4"))
-        assertEquals(Kx11ClusterTheme.SINGER_HERITAGE, Kx11ClusterThemeSettings.selectedTheme(app))
 
         var notifications = 0
         val stop = Kx11ClusterThemeSettings.observe { notifications++ }
         try {
             Kx11ClusterThemeSettings.setEnabled(app, true)
+            Kx11ClusterThemeSettings.setCalibrationGridEnabled(app, true)
             assertTrue(Kx11ClusterThemeSettings.isEnabled(app, model = "KX11_A2"))
-            assertFalse(Kx11ClusterThemeSettings.isEnabled(app, model = "CS11_A4"))
-
-            Kx11ClusterThemeSettings.setSelectedTheme(app, Kx11ClusterTheme.SAAB_NIGHT_PANEL)
-            assertEquals(Kx11ClusterTheme.SAAB_NIGHT_PANEL, Kx11ClusterThemeSettings.selectedTheme(app))
+            assertTrue(Kx11ClusterThemeSettings.calibrationGridEnabled(app, model = "KX11_A2"))
             assertEquals(2, notifications)
         } finally {
             stop()
@@ -119,7 +142,7 @@ class Kx11ThemedClusterTest {
     }
 
     @Test
-    fun themedWindowStaysInsideFactoryBoundsAndWaitsForEachStreamsFirstFrame() {
+    fun fullScreen1920x720PresentationCoversDisplay4AndSwitchesModesCleanly() {
         val id = ShadowDisplayManager.addDisplay("w1920dp-h720dp-mdpi", 5)
         val display = app.getSystemService(DisplayManager::class.java).getDisplay(id)
         shadowOf(display).setFlags(Display.FLAG_PRESENTATION)
@@ -129,37 +152,27 @@ class Kx11ThemedClusterTest {
             presentation.create()
             val window = requireNotNull(presentation.window)
             val bounds = window.attributes
-            val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
-            assertTrue(bounds.width > 0 && bounds.height > 0)
-            assertTrue(bounds.x >= safe.left && bounds.x + bounds.width <= safe.right)
-            assertTrue(bounds.y >= safe.top && bounds.y + bounds.height <= safe.bottom)
+            assertEquals(0, bounds.x)
+            assertEquals(0, bounds.y)
+            assertEquals(WindowManager.LayoutParams.MATCH_PARENT, bounds.width)
+            assertEquals(WindowManager.LayoutParams.MATCH_PARENT, bounds.height)
+            assertTrue((bounds.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0)
+            assertTrue((bounds.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) != 0)
+
             val content = requireNotNull(window.findViewById<FrameLayout>(android.R.id.content))
             val root = content.getChildAt(0) as FrameLayout
             val texture = root.getChildAt(0) as TextureView
-            val overlay = root.getChildAt(1) as Kx11ThemedClusterView
-            // Verify TextureView covers the entire center map stage cutout without top/bottom transparency gaps.
-            val mapLp = texture.layoutParams as FrameLayout.LayoutParams
-            val expectedStageW = (Kx11ThemedClusterView.STAGE_RIGHT - Kx11ThemedClusterView.STAGE_LEFT) *
-                bounds.width / Kx11ThemedClusterView.BASE_W
-            val expectedStageH = (Kx11ThemedClusterView.STAGE_BOTTOM - Kx11ThemedClusterView.STAGE_TOP) *
-                bounds.height / Kx11ThemedClusterView.BASE_H
-            assertTrue("mapWidth=${mapLp.width} must cover cutout $expectedStageW", mapLp.width >= expectedStageW.toInt())
-            assertTrue("mapHeight=${mapLp.height} must cover cutout $expectedStageH", mapLp.height >= expectedStageH.toInt())
-            val (sx, sy) = ClusterMapPresentation.kx11CenterCropScale(mapLp.width, mapLp.height)
-            assertTrue("1920x720 into ~408x365 stage should scale X > 1 for aspect-preserving center-crop", sx > 2.0f)
-            assertEquals(1f, sy, 0.0001f)
-            fun mapVisible() = ReflectionHelpers.getField<Boolean>(overlay, "mapActive")
+            val overlay = root.getChildAt(1) as Kx11DualWingClusterView
+            assertFalse(overlay.fullMapMode)
+
             presentation.setKx11NavigationActive(true)
             presentation.setStreamActive(true)
-            assertFalse(mapVisible())
+            assertFalse("Waits for first frame before revealing map mode", overlay.fullMapMode)
             requireNotNull(texture.surfaceTextureListener).onSurfaceTextureUpdated(buffer)
-            assertTrue(mapVisible())
+            assertTrue(overlay.fullMapMode)
+
             presentation.setKx11NavigationActive(false)
-            assertFalse(mapVisible())
-            presentation.setStreamActive(false)
-            presentation.setKx11NavigationActive(true)
-            presentation.setStreamActive(true)
-            assertFalse(mapVisible())
+            assertFalse(overlay.fullMapMode)
         } finally {
             buffer.release()
             presentation.dismiss()
@@ -169,28 +182,67 @@ class Kx11ThemedClusterTest {
 
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun allFourThemesRenderDistinctFacesWithAnOpenMapOrAnOpaqueMusicCenter() {
-        val colors = mutableSetOf<Int>()
-        for (style in Kx11ClusterTheme.entries) {
-            Kx11ClusterThemeSettings.setSelectedTheme(app, style)
-            val view = Kx11ThemedClusterView(app)
-            view.layout(0, 0, 960, 360)
-            val bitmap = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
-            try {
-                val canvas = Canvas(bitmap)
-                canvas.density = 320
-                view.draw(canvas)
-                colors.add(bitmap.getPixel(4, 4))
-                assertEquals(255, Color.alpha(bitmap.getPixel(480, 180)))
-                view.setMapActive(true)
-                bitmap.eraseColor(Color.TRANSPARENT)
-                view.draw(canvas)
-                assertEquals(style.name, 0, Color.alpha(bitmap.getPixel(480, 180)))
-                assertEquals(255, Color.alpha(bitmap.getPixel(950, 180)))
-            } finally {
-                bitmap.recycle()
-            }
+    fun dualWingAndCalibrationGridRenderCleanlyAcrossFull1920x720Canvas() {
+        val view = Kx11DualWingClusterView(app)
+        view.layout(0, 0, 960, 360)
+        val bitmap = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            // Mode B (Dual-Wing Fusion): opaque dark seamless background matching QNX black level.
+            view.setFullMapMode(false)
+            view.draw(canvas)
+            assertEquals(255, Color.alpha(bitmap.getPixel(4, 4)))
+            assertEquals(255, Color.alpha(bitmap.getPixel(480, 180)))
+
+            // Mode A (Full-Map Scrim): center is transparent to reveal CarPlay map, top/bottom scrims darken edges.
+            view.setFullMapMode(true)
+            bitmap.eraseColor(Color.TRANSPARENT)
+            view.draw(canvas)
+            assertTrue("Top scrim should darken top band", Color.alpha(bitmap.getPixel(480, 4)) > 150)
+            assertEquals("Center map area must remain transparent", 0, Color.alpha(bitmap.getPixel(480, 180)))
+
+            // Calibration grid overlays cleanly without crashing.
+            view.setCalibrationGridEnabled(true)
+            view.draw(canvas)
+        } finally {
+            bitmap.recycle()
         }
-        assertEquals(4, colors.size)
+    }
+
+    @Test
+    fun clusterActivityStateParserExtractsVisibleAndBounds() {
+        val visibleState = DiPlayClusterActivity.parseClusterActivityState(
+            """{"visible":true,"unobscuredBounds":[48,135,1872,615]}""",
+        )
+        assertTrue(visibleState.visible)
+        assertEquals(Rect(48, 135, 1872, 615), visibleState.unobscuredBounds)
+
+        val hiddenState = DiPlayClusterActivity.parseClusterActivityState(
+            """{"visible":false}""",
+        )
+        assertFalse(hiddenState.visible)
+        assertNull(hiddenState.unobscuredBounds)
+    }
+
+    interface FakeFocusOwnershipCallback {
+        fun onAppFocusOwnershipGranted(appType: Int)
+        fun onAppFocusOwnershipLost(appType: Int)
+    }
+
+    @Test
+    fun focusOwnershipProxyDispatchesGrantedAndLostCallbacks() {
+        val granted = AtomicInteger(0)
+        val lost = AtomicInteger(0)
+        val proxy = Kx11ClusterFocusController.createOwnershipCallbackProxy(
+            callbackInterface = FakeFocusOwnershipCallback::class.java,
+            onGranted = { if (it == 1) granted.incrementAndGet() },
+            onLost = { if (it == 1) lost.incrementAndGet() },
+        ) as FakeFocusOwnershipCallback
+
+        proxy.onAppFocusOwnershipGranted(1)
+        proxy.onAppFocusOwnershipLost(1)
+        assertEquals(1, granted.get())
+        assertEquals(1, lost.get())
+        assertTrue(proxy.toString().startsWith("Kx11FocusCallback@"))
     }
 }

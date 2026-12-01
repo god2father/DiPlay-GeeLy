@@ -1,4 +1,4 @@
-﻿package com.shilapi.xcertplay
+package com.shilapi.xcertplay
 
 import android.app.Presentation
 import android.content.Context
@@ -49,7 +49,7 @@ internal class ClusterMapPresentation(
     private var waitingLabel: View? = null
     private var turnCardView: ClusterTurnCardView? = null
     private var videoView: View? = null
-    private var kx11ThemedView: Kx11ThemedClusterView? = null
+    private var kx11DualWingView: Kx11DualWingClusterView? = null
     val dimWindowToken = Any()
     private var kx11MapHasFrame = false
     private var kx11NaviActive = false
@@ -174,50 +174,33 @@ internal class ClusterMapPresentation(
     }
 
     private fun createKx11ThemedContent() {
-        // Keep *every* app pixel, including video and dialog decor, out of the factory status bands.
-        val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
-        val canvasHeight = safe.bottom - safe.top
-        val canvasWidth = minOf(safe.right - safe.left, canvasHeight * Kx11ClusterDisplay.STREAM_WIDTH / Kx11ClusterDisplay.STREAM_HEIGHT)
+        // Fill the entire 1920x720 Display 4 canvas seamlessly; QNX hardware overlays float above.
         window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setBackgroundDrawable(ColorDrawable(Color.parseColor("#05070B")))
             clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             setGravity(Gravity.TOP or Gravity.LEFT)
             attributes = attributes.apply {
-                x = safe.left + (safe.right - safe.left - canvasWidth) / 2
-                y = safe.top
-                width = canvasWidth
-                height = canvasHeight
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                x = 0
+                y = 0
+                width = WindowManager.LayoutParams.MATCH_PARENT
+                height = WindowManager.LayoutParams.MATCH_PARENT
+                flags = flags or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
             }
         }
         val root = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#05070B"))
         }
-        val view = Kx11ThemedClusterView(context)
-        val stageLeft = kotlin.math.floor(Kx11ThemedClusterView.STAGE_LEFT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
-        val stageTop = kotlin.math.floor(Kx11ThemedClusterView.STAGE_TOP * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
-        val stageRight = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_RIGHT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
-        val stageBottom = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_BOTTOM * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
-        val mapWidth = (stageRight - stageLeft).coerceAtLeast(1)
-        val mapHeight = (stageBottom - stageTop).coerceAtLeast(1)
         val texture = TextureView(context)
-        fun applyCenterCrop(viewW: Int, viewH: Int) {
-            if (viewW <= 0 || viewH <= 0) return
-            val (sx, sy) = kx11CenterCropScale(viewW, viewH)
-            texture.setTransform(Matrix().apply {
-                setScale(sx, sy, viewW / 2f, viewH / 2f)
-            })
-        }
         texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(buffer: SurfaceTexture, w: Int, h: Int) {
                 buffer.setDefaultBufferSize(Kx11ClusterDisplay.STREAM_WIDTH, Kx11ClusterDisplay.STREAM_HEIGHT)
-                applyCenterCrop(w, h)
                 kx11MapHasFrame = false
                 outputSurface = Surface(buffer).also(onSurface)
             }
-            override fun onSurfaceTextureSizeChanged(buffer: SurfaceTexture, w: Int, h: Int) {
-                applyCenterCrop(w, h)
-            }
+            override fun onSurfaceTextureSizeChanged(buffer: SurfaceTexture, w: Int, h: Int) = Unit
             override fun onSurfaceTextureUpdated(buffer: SurfaceTexture) {
                 if (kx11NaviActive && streamActive && !kx11MapHasFrame) {
                     kx11MapHasFrame = true
@@ -233,12 +216,12 @@ internal class ClusterMapPresentation(
                 return true
             }
         }
-        val mapParams = FrameLayout.LayoutParams(mapWidth, mapHeight, Gravity.TOP or Gravity.LEFT).apply {
-            leftMargin = stageLeft
-            topMargin = stageTop
+        root.addView(texture, FrameLayout.LayoutParams(-1, -1))
+        val view = Kx11DualWingClusterView(context) { inReverse ->
+            // Safety auto-yield: immediately hide Display 4 on reverse gear so 360 camera is never contested.
+            setMapVisible(!inReverse)
         }
-        root.addView(texture, mapParams)
-        kx11ThemedView = view
+        kx11DualWingView = view
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
     }
@@ -247,11 +230,12 @@ internal class ClusterMapPresentation(
         if (kx11NaviActive == active) return
         kx11MapHasFrame = false
         kx11NaviActive = active
+        kx11DualWingView?.setNavigationActive(active)
         updateKx11Map()
     }
 
     private fun updateKx11Map() {
-        kx11ThemedView?.setMapActive(kx11NaviActive && streamActive && kx11MapHasFrame)
+        kx11DualWingView?.setFullMapMode(kx11NaviActive && streamActive && kx11MapHasFrame)
     }
 
     override fun onStart() {

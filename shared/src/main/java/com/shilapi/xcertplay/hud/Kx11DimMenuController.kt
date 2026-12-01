@@ -355,6 +355,98 @@ object Kx11DimMenuController {
         else -> null
     }
 
+    /**
+     * Plan 2 (AdaptAPI reflection): Enumerates all `public static final int` mode constants from
+     * `IDimMenuInteraction`, `DimMenuInteraction`, and `INaviInteraction` loaded in the app's
+     * ClassLoader (zero OEM APK modification).
+     */
+    fun enumerateModeConstants(): Map<String, Int> {
+        val result = linkedMapOf<String, Int>()
+        val classNames = listOf(
+            MENU_INTERFACE,
+            MENU_CLASS,
+            "com.ecarx.xui.adaptapi.diminteraction.INaviInteraction",
+            "com.ecarx.xui.adaptapi.diminteraction.IDimMenuInteraction\$NaviMode",
+        )
+        for (name in classNames) {
+            val cls = runCatching { Class.forName(name) }.getOrNull() ?: continue
+            extractStaticIntConstants(cls, result)
+        }
+        return result
+    }
+
+    internal fun extractStaticIntConstants(cls: Class<*>, out: MutableMap<String, Int>) {
+        val shortName = cls.simpleName
+        for (field in cls.fields) {
+            val mods = field.modifiers
+            if (!java.lang.reflect.Modifier.isStatic(mods) || !java.lang.reflect.Modifier.isFinal(mods)) continue
+            if (field.type != Int::class.javaPrimitiveType) continue
+            runCatching {
+                val value = field.getInt(null)
+                out["$shortName.${field.name}"] = value
+            }
+        }
+    }
+
+    /**
+     * Plan 2 diagnostic probe: initializes AdaptAPI, waits briefly for `IConnectWatcher.onConnected()`,
+     * enumerates all mode constants, and invokes `switchNaviMode(mode)` across discovered candidate
+     * modes (falling back to 1, 2, 3), returning a full report that bypasses `persist.log.tag=ERROR`.
+     */
+    fun probeAllModes(context: Context, onReport: (String) -> Unit) {
+        val app = context.applicationContext
+        worker.execute {
+            val report = StringBuilder()
+            report.appendLine("[Plan 2] AdaptAPI DimMenuInteraction Full State Machine Probe")
+            ensureInitialized(app)
+            val deadline = System.currentTimeMillis() + 1_200L
+            while (!synchronized(lock) { connected } && System.currentTimeMillis() < deadline) {
+                runCatching { Thread.sleep(100L) }
+            }
+            val (root, isConnected, hasWatcher) = synchronized(lock) {
+                Triple(rootInstance, connected, watcherRegistered)
+            }
+            report.appendLine("root=${root?.javaClass?.name ?: "null"} watcherRegistered=$hasWatcher connected=$isConnected")
+            if (root != null) resolveMenuFromRoot(root)
+            val (menu, method) = synchronized(lock) { menuInstance to switchNaviModeMethod }
+            report.appendLine("menu=${menu?.javaClass?.name ?: "null"} switchNaviMode=${method?.toString() ?: "null"}")
+
+            val constants = enumerateModeConstants()
+            if (constants.isEmpty()) {
+                report.appendLine("constants: (none found in ClassLoader)")
+            } else {
+                report.appendLine("constants (${constants.size}):")
+                constants.entries.take(30).forEach { (k, v) -> report.appendLine("  $k = $v") }
+            }
+
+            val candidateModes = linkedSetOf<Int>()
+            constants.filterKeys { it.contains("NAVI", ignoreCase = true) || it.contains("MODE", ignoreCase = true) }
+                .values.forEach { if (it in 0..10) candidateModes.add(it) }
+            listOf(1, 2, 3).forEach { candidateModes.add(it) }
+
+            if (menu != null && method != null) {
+                for (mode in candidateModes) {
+                    val outcome = runCatching {
+                        val res = method.invoke(menu, mode)
+                        "returned=$res"
+                    }.getOrElse { err ->
+                        val rootErr = err.cause ?: err
+                        "ERR=${rootErr.javaClass.simpleName}:${rootErr.message}"
+                    }
+                    report.appendLine("  switchNaviMode($mode) -> $outcome")
+                }
+            } else {
+                report.appendLine("SKIP switchNaviMode: menu handle unavailable")
+            }
+
+            val text = report.toString().trim()
+            runCatching {
+                java.io.File(app.filesDir, "kx11_cluster_probe.log").appendText("$text\n")
+            }
+            runCatching { onReport(text) }
+        }
+    }
+
     /** Test-only reset helper. */
     internal fun resetForTest() {
         synchronized(lock) {

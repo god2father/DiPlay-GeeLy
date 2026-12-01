@@ -57,4 +57,22 @@ class Kx11DimMenuControllerTest {
         assertEquals(1, connectedCount.get())
         assertEquals(1, disconnectedCount.get())
     }
+
+    @Suppress("unused")
+    private object FakeDimMenuConstants {
+        @JvmField val NAVI_MODE_OFF = 0
+        @JvmField val NAVI_MODE_FULL = 1
+        @JvmField val NAVI_MODE_SIMPLIFY = 2
+        @JvmField val LABEL = "ignore-non-int"
+    }
+
+    @Test
+    fun extractStaticIntConstantsEnumeratesModeIntegersOnly() {
+        val found = linkedMapOf<String, Int>()
+        Kx11DimMenuController.extractStaticIntConstants(FakeDimMenuConstants::class.java, found)
+        assertEquals(0, found["FakeDimMenuConstants.NAVI_MODE_OFF"])
+        assertEquals(1, found["FakeDimMenuConstants.NAVI_MODE_FULL"])
+        assertEquals(2, found["FakeDimMenuConstants.NAVI_MODE_SIMPLIFY"])
+        assertFalse(found.containsKey("FakeDimMenuConstants.LABEL"))
+    }
 }

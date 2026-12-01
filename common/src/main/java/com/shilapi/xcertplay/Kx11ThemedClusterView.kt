@@ -192,20 +192,22 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
     /** Advances needle damping and returns true if another animation frame is needed. */
     private fun stepPhysics(): Boolean {
         val snap = telemetry.snapshot() ?: return false
+        val targetRpm = snap.rpm ?: 0f
         smoothSpeed += (snap.speedKmh - smoothSpeed) * NEEDLE_DAMPING
-        smoothRpm += (snap.rpm - smoothRpm) * NEEDLE_DAMPING
-        smoothPowerReserve += (snap.powerReservePct - smoothPowerReserve) * 0.24f
+        smoothRpm += (targetRpm - smoothRpm) * NEEDLE_DAMPING
+        val targetReserve = (100f - (snap.speedKmh / 240f).coerceIn(0f, 1f) * 60f).coerceIn(0f, 100f)
+        smoothPowerReserve += (targetReserve - smoothPowerReserve) * 0.24f
         val saabTargetAlpha = if (smoothRpm >= SAAB_WAKE_RPM) 1f else 0.08f
         smoothSaabTachAlpha += (saabTargetAlpha - smoothSaabTachAlpha) * 0.22f
 
         val speedMoving = abs(snap.speedKmh - smoothSpeed) > 0.15f
-        val rpmMoving = abs(snap.rpm - smoothRpm) > 12f
-        val reserveMoving = theme == Kx11ClusterTheme.ROLLS_ROYCE && abs(snap.powerReservePct - smoothPowerReserve) > 0.2f
+        val rpmMoving = abs(targetRpm - smoothRpm) > 12f
+        val reserveMoving = theme == Kx11ClusterTheme.ROLLS_ROYCE && abs(targetReserve - smoothPowerReserve) > 0.2f
         val saabMoving = theme == Kx11ClusterTheme.SAAB_NIGHT_PANEL && abs(saabTargetAlpha - smoothSaabTachAlpha) > 0.015f
 
         if (!speedMoving) smoothSpeed = snap.speedKmh
-        if (!rpmMoving) smoothRpm = snap.rpm
-        if (!reserveMoving) smoothPowerReserve = snap.powerReservePct
+        if (!rpmMoving) smoothRpm = targetRpm
+        if (!reserveMoving) smoothPowerReserve = targetReserve
         if (!saabMoving) smoothSaabTachAlpha = saabTargetAlpha
 
         return speedMoving || rpmMoving || reserveMoving || saabMoving

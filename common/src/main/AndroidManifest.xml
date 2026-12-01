@@ -149,6 +149,21 @@
         </activity>
 
         <activity
+            android:name="com.shilapi.xcertplay.cluster.DiPlayClusterActivity"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:resizeableActivity="true"
+            android:excludeFromRecents="true"
+            android:allowEmbedded="true"
+            android:configChanges="density|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:theme="@style/Theme.AdbCluster">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.car.cluster.NAVIGATION" />
+            </intent-filter>
+        </activity>
+
+        <activity
             android:name="com.shilapi.xcertplay.CarPlayVideoActivity"
             android:configChanges="density|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:exported="false"
