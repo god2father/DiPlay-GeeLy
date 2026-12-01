@@ -1404,9 +1404,11 @@ open class CarPlayHostActivity : ComponentActivity() {
             return
         }
         val kx11Themed = Kx11ClusterThemeSettings.isEnabled(this)
+        val kx11DualWing = kx11Themed && Kx11ClusterThemeSettings.selectedTheme(this).isDualWing
         if (!AirPlayPersistence.loadClusterMapEnabled(this) && !kx11Themed) {
             clusterLaunchGate.reset()
             dismissClusterPresentation()
+            com.shilapi.xcertplay.cluster.DiPlayClusterActivity.dismissActive()
             return
         }
         // On 2025 KX11_A2, keep the factory 3-zone cluster intact while not navigating unless the
@@ -1445,24 +1447,47 @@ open class CarPlayHostActivity : ComponentActivity() {
             return
         }
         clusterPresentation?.let { existing ->
-            if (existing.kx11Themed == kx11Themed) {
+            if (existing.kx11Themed == kx11Themed && existing.kx11DualWing == kx11DualWing) {
                 existing.setKx11NavigationActive(kx11NaviActive)
                 return
             }
-            dismissClusterPresentation()
         }
         val display = ClusterMapPresentation.findDisplay(this, theme) ?: run {
             appendLog("Cluster map: no cluster projection display among ${ClusterMapPresentation.describeDisplays(this)}")
+            if (clusterPresentation != null) dismissClusterPresentation()
             return
         }
+        if (clusterPresentation != null) {
+            dismissClusterPresentation()
+        }
         lateinit var presentation: ClusterMapPresentation
-        presentation = ClusterMapPresentation(this, display, theme, kx11Themed) { surface ->
+        presentation = ClusterMapPresentation(
+            context = this,
+            display = display,
+            theme = theme,
+            kx11Themed = kx11Themed,
+            kx11DualWing = kx11DualWing,
+            onKx11VisibilityChanged = { visible ->
+                runOnUiThread {
+                    if (!isDestroyed && clusterPresentation === presentation) {
+                        com.shilapi.xcertplay.hud.Kx11DimMenuController.setSafetyYielded(this, !visible)
+                        if (presentation.kx11Themed) {
+                            if (visible) {
+                                com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowShown(this, presentation.dimWindowToken)
+                            } else {
+                                com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowDismissed(this, presentation.dimWindowToken)
+                            }
+                        }
+                    }
+                }
+            },
+        ) { surface ->
             runOnUiThread { if (clusterPresentation === presentation) onClusterSurface(surface) }
         }
         // The system dismisses a presentation when its display goes away; allow a new one on resume.
         presentation.setOnDismissListener {
             if (clusterPresentation === presentation) {
-                if (presentation.kx11Themed) {
+                if (presentation.kx11Themed || Kx11ClusterDisplay.supported()) {
                     dismissClusterPresentation()
                     return@setOnDismissListener
                 }
@@ -1477,17 +1502,35 @@ open class CarPlayHostActivity : ComponentActivity() {
             presentation.outputSurface?.let(::onClusterSurface)
             updateClusterMapShown()
             presentation.setStreamActive(SCREEN_TYPE_ALT in activeScreenStreamTypes)
-            if (kx11Themed) {
-                presentation.setKx11NavigationActive(kx11NaviActive)
-                com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowShown(this, presentation.dimWindowToken)
+            if (Kx11ClusterDisplay.supported()) {
+                if (kx11Themed) {
+                    presentation.setKx11NavigationActive(kx11NaviActive)
+                    if (presentation.mapVisible) {
+                        com.shilapi.xcertplay.hud.Kx11DimMenuController.setSafetyYielded(this, false)
+                        com.shilapi.xcertplay.hud.Kx11DimMenuController.themedWindowShown(this, presentation.dimWindowToken)
+                    } else {
+                        com.shilapi.xcertplay.hud.Kx11DimMenuController.setSafetyYielded(this, true)
+                    }
+                } else if (!presentation.mapVisible) {
+                    com.shilapi.xcertplay.hud.Kx11DimMenuController.setSafetyYielded(this, true)
+                }
                 com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnOwnershipLostListener {
                     runOnUiThread {
                         if (!isDestroyed && clusterPresentation === presentation) {
-                            appendLog("Cluster map: OEM navigation took focus; hiding Display 4")
-                            presentation.setMapVisible(false)
+                            appendLog("Cluster map: OEM navigation took focus; yielding Display 4")
+                            presentation.setKx11FocusOwned(false)
                         }
                     }
                 }
+                com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnFocusRestoredListener {
+                    runOnUiThread {
+                        if (!isDestroyed && clusterPresentation === presentation) {
+                            appendLog("Cluster map: OEM released navigation focus; resuming Display 4 if gear is safe")
+                            presentation.setKx11FocusOwned(true)
+                        }
+                    }
+                }
+                com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.startPassiveNavigationFocusMonitor(this)
             }
             applyClusterTurnOverlay()
             Log.i(ClusterMapPresentation.TAG, "cluster presentation shown display=${display.displayId} name=${display.name}")
@@ -1612,17 +1655,20 @@ open class CarPlayHostActivity : ComponentActivity() {
         activeAirPlaySession = null
         mainHandler.removeCallbacks(releaseIdleCluster)
         clusterReleasedWhileIdle = false
-        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnOwnershipLostListener(null)
-        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.abandonNavigationFocus(this)
+        // Dismiss Presentation windows FIRST so OEM cluster restoration never flashes over our overlay.
+        dismissClusterPresentation()
         if (CarPlayBackgroundSession.isOwner(this)) {
             com.shilapi.xcertplay.hud.Kx11DimMenuController.onNaviActiveChanged(this, false)
             com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clear()
         }
-        dismissClusterPresentation()
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.restoreClusterDefaults(this)
     }
 
     private fun dismissClusterPresentation() {
         ClusterActivityOutput.stop(this)
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.stopPassiveNavigationFocusMonitor()
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnOwnershipLostListener(null)
+        com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.setOnFocusRestoredListener(null)
         val presentations = (clusterLayers.values + listOfNotNull(clusterPresentation)).distinct()
         clusterLayers.clear()
         clusterPresentation = null

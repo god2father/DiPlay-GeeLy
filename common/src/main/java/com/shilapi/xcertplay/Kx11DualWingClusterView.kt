@@ -13,6 +13,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextPaint
 import android.text.TextUtils
 import android.view.View
@@ -20,34 +21,30 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 /**
  * Full-screen 1920x720 QNX-harmonized cluster view for 2025 Geely Xingyue L (KX11_A2) Display 4.
  *
- * Supports two modes per the engineering specification (Document Section 4.2 & 4.3):
- * - **Mode A (Full-Screen Map Scrim Overlay)**: Transparent over the full-bleed 1920x720 CarPlay
- *   map TextureView, painting top (`y: 0..150`) and bottom (`y: 575..720`) edge scrims so QNX
- *   white digital speed and bottom RPM bar remain crisp over daytime maps, plus a subtle radial
- *   backing behind the QNX top-right TBT card when navigating.
- * - **Mode B (Native Dual-Wing Fusion)**: Full `#05070B -> #0B111C` canvas matching QNX black
- *   levels; center ADAS stage (`x: 680..1240`) left completely clean with a subtle bottom ambient
- *   rim glow; left wing (`x: 48..640`) shows CarPlay album art + track info + 10Hz-integrated
- *   trip stats (tabular numerals `tnum`); right-upper (`x: 1280..1872, y: 135..370`) smoothly
- *   fades out in 250 ms when navigating (and fades back in 2 s after navigation ends) so QNX TBT
- *   never collides; right-lower (`y: 385..595`) shows real gear, fuel level, and connection status.
- * - **1-Minute Pixel Calibration Grid**: Optional 100px grid + 4 colored 25%-alpha QNX exclusion
- *   boxes so one dashboard photo calibrates safe areas to ±5px.
+ * Snapdragon 8155 rendering optimizations:
+ * - Zero `saveLayerAlpha` offscreen allocation at steady state (`rightTopAlpha >= 0.99f`);
+ *   offscreen alpha layer is only used during the 250 ms TBT fade transition.
+ * - Pre-computed layout `RectF`s, cached gradient `Shader`s, and cached formatted/ellipsized
+ *   strings eliminate per-frame allocations inside `onDraw()`.
+ * - Suppresses redundant `invalidate()` calls from media/telemetry updates while in full-map mode.
+ * - Reports explicit 3-state [Kx11GearSafety] (`SAFE_NON_REVERSE / REVERSE / UNKNOWN`) so reverse
+ *   or unknown gear never loses yield priority.
  */
 internal class Kx11DualWingClusterView(
     context: Context,
-    private val onReverseGearChanged: (Boolean) -> Unit = {},
+    private val onGearSafetyChanged: (Kx11GearSafety) -> Unit = {},
 ) : View(context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var telemetryClient: Kx11VehicleTelemetryClient? = null
     private var stopThemeObserve: (() -> Unit)? = null
     private var stopMusicObserve: (() -> Unit)? = null
-    private var lastReverseState = false
+    private var lastGearSafety: Kx11GearSafety = Kx11GearSafety.UNKNOWN
 
     @Volatile private var snapshot: Kx11TelemetrySnapshot? = null
     @Volatile private var mediaTitle: String = ""
@@ -66,6 +63,11 @@ internal class Kx11DualWingClusterView(
 
     private var rightTopAnimator: ValueAnimator? = null
     private val restoreRightTopTask = Runnable { animateRightTopAlpha(1f) }
+    private val clockTickTask = Runnable {
+        refreshClockText(force = true)
+        if (!fullMapMode) invalidate()
+        scheduleNextClockTick()
+    }
 
     // Reusable paints
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -73,10 +75,12 @@ internal class Kx11DualWingClusterView(
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textSize = 32f
     }
     private val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#B0BAC9")
         typeface = Typeface.SANS_SERIF
+        textSize = 24f
     }
     private val tabularPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
@@ -89,17 +93,76 @@ internal class Kx11DualWingClusterView(
         textSize = 18f
     }
 
-    private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    // Precomputed static layout rectangles (zero per-frame RectF allocations)
+    private val mediaRect = RectF(
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.left,
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.top,
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.right,
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.top + 265f,
+    )
+    private val artRect = RectF(
+        mediaRect.left + 26f,
+        mediaRect.top + 32f,
+        mediaRect.left + 26f + 156f,
+        mediaRect.top + 32f + 156f,
+    )
+    private val mediaBarRect = RectF(
+        mediaRect.left + 26f,
+        mediaRect.bottom - 38f,
+        mediaRect.right - 26f,
+        mediaRect.bottom - 30f,
+    )
+    private val tripRect = RectF(
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.left,
+        mediaRect.bottom + 18f,
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.right,
+        Kx11ClusterSafeArea.LEFT_WING_GOLD.bottom,
+    )
+    private val fuelBarRect = RectF(
+        Kx11ClusterSafeArea.RIGHT_WING_BOTTOM_STABLE.left + 32f,
+        Kx11ClusterSafeArea.RIGHT_WING_BOTTOM_STABLE.top + 162f,
+        Kx11ClusterSafeArea.RIGHT_WING_BOTTOM_STABLE.right - 32f,
+        Kx11ClusterSafeArea.RIGHT_WING_BOTTOM_STABLE.top + 174f,
+    )
     private val tempRect = RectF()
+
+    // Cached formatted text to avoid per-frame String.format / Date / TextUtils.ellipsize allocations
+    private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+    private val reusableDate = Date()
+    private var lastClockMinute: Long = -1L
+    private var cachedClockText: String = "--:--"
+    private var cachedRawTitle: String = ""
+    private var cachedEllipsizedTitle: String = "CarPlay 媒体待机"
+    private var cachedRawArtist: String = ""
+    private var cachedEllipsizedArtist: String = "无线连接就绪"
+    private var cachedDistTenth: Int = -1
+    private var cachedDistText: String = "0.0 km"
+    private var cachedDurSec: Long = -1L
+    private var cachedDurText: String = "00:00"
+    private var cachedAvgInt: Int = -1
+    private var cachedAvgText: String = "0 km/h"
+    private var cachedRpmInt: Int = Int.MIN_VALUE
+    private var cachedRpmText: String = "转速与车速由原厂顶底栏实时呈现"
+    private var cachedGearLabel: String = "--"
+    private var cachedGearText: String = "档位 --"
+    private var cachedFuelPctInt: Int = -1
+    private var cachedFuelText: String = "车况通道已就绪"
 
     init {
         setWillNotDraw(false)
+        refreshClockText(force = true)
         syncSettings()
     }
 
     fun setFullMapMode(enabled: Boolean) {
         if (fullMapMode == enabled) return
         fullMapMode = enabled
+        if (enabled) {
+            mainHandler.removeCallbacks(clockTickTask)
+        } else if (isAttachedToWindow) {
+            refreshClockText(force = true)
+            scheduleNextClockTick()
+        }
         invalidate()
     }
 
@@ -126,7 +189,7 @@ internal class Kx11DualWingClusterView(
         mediaArtist = artist.orEmpty()
         mediaProgress = progress.coerceIn(0f, 1f)
         if (artwork != null) mediaAlbumArt = artwork
-        postInvalidate()
+        if (!fullMapMode) postInvalidate()
     }
 
     private fun animateRightTopAlpha(target: Float) {
@@ -136,7 +199,7 @@ internal class Kx11DualWingClusterView(
             duration = RIGHT_TOP_FADE_MS
             addUpdateListener {
                 rightTopAlpha = it.animatedValue as Float
-                invalidate()
+                if (!fullMapMode) invalidate()
             }
         }
         rightTopAnimator = anim
@@ -148,8 +211,27 @@ internal class Kx11DualWingClusterView(
         invalidate()
     }
 
+    private fun scheduleNextClockTick() {
+        mainHandler.removeCallbacks(clockTickTask)
+        if (!isAttachedToWindow || fullMapMode) return
+        val nowMs = System.currentTimeMillis()
+        val delayMs = (60_000L - (nowMs % 60_000L)).coerceIn(1_000L, 60_000L)
+        mainHandler.postDelayed(clockTickTask, delayMs)
+    }
+
+    private fun refreshClockText(force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        val minute = nowMs / 60_000L
+        if (!force && minute == lastClockMinute) return
+        lastClockMinute = minute
+        reusableDate.time = nowMs
+        cachedClockText = timeFormat.format(reusableDate)
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        refreshClockText(force = true)
+        scheduleNextClockTick()
         stopThemeObserve = Kx11ClusterThemeSettings.observe {
             mainHandler.post { syncSettings() }
         }
@@ -158,24 +240,25 @@ internal class Kx11DualWingClusterView(
                 mediaTitle = snap.info.title.orEmpty()
                 mediaArtist = snap.info.artist.orEmpty()
                 mediaAlbumArt = snap.artwork?.takeIf { !it.isRecycled }
-                invalidate()
+                if (!fullMapMode) invalidate()
             }
         }
         val client = Kx11VehicleTelemetryClient(context) {
             val next = telemetryClient?.snapshot()
             snapshot = next
-            val reverse = next?.isReverseGear == true
-            if (reverse != lastReverseState) {
-                lastReverseState = reverse
-                mainHandler.post { onReverseGearChanged(reverse) }
+            val safety = next?.gearSafety ?: Kx11GearSafety.UNKNOWN
+            if (safety != lastGearSafety) {
+                lastGearSafety = safety
+                mainHandler.post { onGearSafetyChanged(safety) }
             }
-            postInvalidate()
+            if (!fullMapMode) postInvalidate()
         }
         telemetryClient = client
         client.start()
     }
 
     override fun onDetachedFromWindow() {
+        mainHandler.removeCallbacks(clockTickTask)
         mainHandler.removeCallbacks(restoreRightTopTask)
         rightTopAnimator?.cancel()
         rightTopAnimator = null
@@ -271,8 +354,9 @@ internal class Kx11DualWingClusterView(
 
     /** Mode B: Seamless dark QNX-harmonized dual-wing layout. */
     private fun drawDualWingFusion(canvas: Canvas) {
-        val snap = snapshot
-        val night = snap?.nightMode == true
+        val rawSnap = snapshot
+        val freshSnap = rawSnap?.takeIf { it.isSpeedFreshAt(SystemClock.elapsedRealtime()) }
+        val night = rawSnap?.nightMode == true
 
         // Seamless vertical dark background matching QNX black level (#05070B -> #0B111C)
         fillPaint.shader = darkBgShader
@@ -285,26 +369,22 @@ internal class Kx11DualWingClusterView(
         canvas.drawOval(stage.left + 20f, stage.bottom - 110f, stage.right - 20f, stage.bottom + 30f, fillPaint)
         fillPaint.shader = null
 
-        drawLeftWing(canvas, snap)
+        drawLeftWing(canvas, freshSnap)
         if (rightTopAlpha > 0.01f) {
-            drawRightWingTop(canvas, snap, rightTopAlpha)
+            drawRightWingTop(canvas, freshSnap, rightTopAlpha)
         }
-        drawRightWingBottom(canvas, snap)
+        drawRightWingBottom(canvas, rawSnap)
     }
 
     private fun drawLeftWing(canvas: Canvas, snap: Kx11TelemetrySnapshot?) {
-        val wing = Kx11ClusterSafeArea.LEFT_WING_GOLD
         // Upper card: CarPlay Media (height 265px)
-        val mediaRect = RectF(wing.left, wing.top, wing.right, wing.top + 265f)
         drawGlassCard(canvas, mediaRect)
 
-        val artSize = 156f
-        val artRect = RectF(mediaRect.left + 26f, mediaRect.top + 32f, mediaRect.left + 26f + artSize, mediaRect.top + 32f + artSize)
         val art = mediaAlbumArt
         if (art != null && !art.isRecycled) {
             canvas.drawBitmap(art, null, artRect, fillPaint)
         } else {
-            fillPaint.color = Color.parseColor("#182235")
+            fillPaint.color = COLOR_ART_PLACEHOLDER
             canvas.drawRoundRect(artRect, 20f, 20f, fillPaint)
             subPaint.textSize = 24f
             subPaint.textAlign = Paint.Align.CENTER
@@ -315,88 +395,129 @@ internal class Kx11DualWingClusterView(
         val textLeft = artRect.right + 24f
         val maxTextW = mediaRect.right - textLeft - 24f
         titlePaint.textSize = 32f
-        val displayTitle = mediaTitle.ifBlank { "CarPlay 媒体待机" }
-        val ellipsizedTitle = TextUtils.ellipsize(displayTitle, titlePaint, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(ellipsizedTitle, textLeft, mediaRect.top + 88f, titlePaint)
+        val rawTitle = mediaTitle
+        if (rawTitle != cachedRawTitle) {
+            cachedRawTitle = rawTitle
+            val displayTitle = rawTitle.ifBlank { "CarPlay 媒体待机" }
+            cachedEllipsizedTitle = TextUtils.ellipsize(displayTitle, titlePaint, maxTextW, TextUtils.TruncateAt.END).toString()
+        }
+        canvas.drawText(cachedEllipsizedTitle, textLeft, mediaRect.top + 88f, titlePaint)
 
         subPaint.textSize = 24f
-        val displayArtist = mediaArtist.ifBlank { "无线连接就绪" }
-        val ellipsizedArtist = TextUtils.ellipsize(displayArtist, subPaint, maxTextW, TextUtils.TruncateAt.END).toString()
-        canvas.drawText(ellipsizedArtist, textLeft, mediaRect.top + 132f, subPaint)
+        val rawArtist = mediaArtist
+        if (rawArtist != cachedRawArtist) {
+            cachedRawArtist = rawArtist
+            val displayArtist = rawArtist.ifBlank { "无线连接就绪" }
+            cachedEllipsizedArtist = TextUtils.ellipsize(displayArtist, subPaint, maxTextW, TextUtils.TruncateAt.END).toString()
+        }
+        canvas.drawText(cachedEllipsizedArtist, textLeft, mediaRect.top + 132f, subPaint)
 
         // Sleek progress bar
-        val barTop = mediaRect.bottom - 38f
-        val barRect = RectF(mediaRect.left + 26f, barTop, mediaRect.right - 26f, barTop + 8f)
-        fillPaint.color = Color.parseColor("#243248")
-        canvas.drawRoundRect(barRect, 4f, 4f, fillPaint)
+        fillPaint.color = COLOR_BAR_TRACK
+        canvas.drawRoundRect(mediaBarRect, 4f, 4f, fillPaint)
         if (mediaProgress > 0f) {
-            val activeRect = RectF(barRect.left, barRect.top, barRect.left + barRect.width() * mediaProgress, barRect.bottom)
-            fillPaint.color = Color.parseColor("#67B7FF")
-            canvas.drawRoundRect(activeRect, 4f, 4f, fillPaint)
+            tempRect.set(
+                mediaBarRect.left,
+                mediaBarRect.top,
+                mediaBarRect.left + mediaBarRect.width() * mediaProgress,
+                mediaBarRect.bottom,
+            )
+            fillPaint.color = COLOR_MEDIA_PROGRESS
+            canvas.drawRoundRect(tempRect, 4f, 4f, fillPaint)
         }
 
-        // Lower card: 10Hz Speed-Integrated Trip Stats Bar (tabular numerals)
-        val tripRect = RectF(wing.left, mediaRect.bottom + 18f, wing.right, wing.bottom)
+        // Lower card: Speed-Integrated Trip Stats Bar (tabular numerals)
         drawGlassCard(canvas, tripRect)
 
         val colW = tripRect.width() / 3f
-        val distStr = String.format(Locale.US, "%.1f km", snap?.tripDistanceKm ?: 0f)
+        val distTenth = ((snap?.tripDistanceKm ?: 0f) * 10f).roundToInt()
+        if (distTenth != cachedDistTenth) {
+            cachedDistTenth = distTenth
+            cachedDistText = String.format(Locale.US, "%.1f km", distTenth / 10f)
+        }
         val durSec = snap?.tripDurationSec ?: 0L
-        val durStr = String.format(Locale.US, "%02d:%02d", durSec / 60L, durSec % 60L)
-        val avgStr = String.format(Locale.US, "%.0f km/h", snap?.tripAvgSpeedKmh ?: 0f)
+        if (durSec != cachedDurSec) {
+            cachedDurSec = durSec
+            cachedDurText = String.format(Locale.US, "%02d:%02d", durSec / 60L, durSec % 60L)
+        }
+        val avgInt = (snap?.tripAvgSpeedKmh ?: 0f).roundToInt()
+        if (avgInt != cachedAvgInt) {
+            cachedAvgInt = avgInt
+            cachedAvgText = "$avgInt km/h"
+        }
 
-        drawMetricColumn(canvas, tripRect.left, tripRect.top, colW, tripRect.height(), "本程里程", distStr)
-        drawMetricColumn(canvas, tripRect.left + colW, tripRect.top, colW, tripRect.height(), "行驶时长", durStr)
-        drawMetricColumn(canvas, tripRect.left + colW * 2f, tripRect.top, colW, tripRect.height(), "平均车速", avgStr)
+        drawMetricColumn(canvas, tripRect.left, tripRect.top, colW, tripRect.height(), "本程里程", cachedDistText)
+        drawMetricColumn(canvas, tripRect.left + colW, tripRect.top, colW, tripRect.height(), "行驶时长", cachedDurText)
+        drawMetricColumn(canvas, tripRect.left + colW * 2f, tripRect.top, colW, tripRect.height(), "平均车速", cachedAvgText)
     }
 
     private fun drawRightWingTop(canvas: Canvas, snap: Kx11TelemetrySnapshot?, alpha: Float) {
         val rect = Kx11ClusterSafeArea.RIGHT_WING_TOP_TBT
-        val alphaInt = (alpha.coerceIn(0f, 1f) * 255).toInt()
-        canvas.saveLayerAlpha(rect, alphaInt)
+        // Avoid steady-state offscreen layer allocation (~0.53 MiB RGBA): only use saveLayerAlpha
+        // during the 250 ms fade transition (alpha in 0.01..0.99).
+        val useOffscreenLayer = alpha < 0.99f
+        val savedLayer = if (useOffscreenLayer) {
+            val alphaInt = (alpha.coerceIn(0f, 1f) * 255).toInt()
+            canvas.saveLayerAlpha(rect, alphaInt)
+        } else {
+            -1
+        }
         drawGlassCard(canvas, rect)
 
+        refreshClockText(force = false)
         tabularPaint.textSize = 56f
         tabularPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText(timeFormat.format(Date()), rect.left + 32f, rect.top + 96f, tabularPaint)
+        canvas.drawText(cachedClockText, rect.left + 32f, rect.top + 96f, tabularPaint)
 
         subPaint.textSize = 24f
         subPaint.textAlign = Paint.Align.LEFT
         canvas.drawText("日常巡航 · 导航开启时自动让位给原厂转向卡", rect.left + 32f, rect.top + 150f, subPaint)
 
         val liveRpm = snap?.rpm
-        val statusText = if (liveRpm != null && snap.rpmFromLiveSensor) {
-            String.format(Locale.US, "实测转速 %.0f RPM", liveRpm)
-        } else {
-            "转速与车速由原厂顶底栏实时呈现"
+        val rpmKey = if (liveRpm != null && snap.rpmFromLiveSensor) liveRpm.roundToInt() else -1
+        if (rpmKey != cachedRpmInt) {
+            cachedRpmInt = rpmKey
+            cachedRpmText = if (rpmKey >= 0) "实测转速 $rpmKey RPM" else "转速与车速由原厂顶底栏实时呈现"
         }
         subPaint.textSize = 22f
-        canvas.drawText(statusText, rect.left + 32f, rect.top + 194f, subPaint)
-        canvas.restore()
+        canvas.drawText(cachedRpmText, rect.left + 32f, rect.top + 194f, subPaint)
+        if (useOffscreenLayer) {
+            canvas.restoreToCount(savedLayer)
+        }
     }
 
     private fun drawRightWingBottom(canvas: Canvas, snap: Kx11TelemetrySnapshot?) {
         val rect = Kx11ClusterSafeArea.RIGHT_WING_BOTTOM_STABLE
         drawGlassCard(canvas, rect)
 
-        // Real gear badge (ON_CHANGE VHAL)
         val gear = snap?.gearLabel ?: "--"
+        if (gear != cachedGearLabel) {
+            cachedGearLabel = gear
+            cachedGearText = "档位 $gear"
+        }
         tabularPaint.textSize = 54f
         tabularPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText("档位 $gear", rect.left + 32f, rect.top + 86f, tabularPaint)
+        canvas.drawText(cachedGearText, rect.left + 32f, rect.top + 86f, tabularPaint)
 
-        // Fuel bar if available
         val fuelPct = (snap?.fuelPct ?: 0f).coerceIn(0f, 1f)
+        val fuelInt = (fuelPct * 100f).roundToInt()
+        if (fuelInt != cachedFuelPctInt) {
+            cachedFuelPctInt = fuelInt
+            cachedFuelText = if (fuelInt > 0) "油量参考 $fuelInt%" else "车况通道已就绪"
+        }
         subPaint.textSize = 24f
-        val fuelText = if (fuelPct > 0f) String.format(Locale.US, "油量参考 %.0f%%", fuelPct * 100f) else "车况通道已就绪"
-        canvas.drawText(fuelText, rect.left + 32f, rect.top + 140f, subPaint)
+        canvas.drawText(cachedFuelText, rect.left + 32f, rect.top + 140f, subPaint)
 
-        val barRect = RectF(rect.left + 32f, rect.top + 162f, rect.right - 32f, rect.top + 174f)
-        fillPaint.color = Color.parseColor("#243248")
-        canvas.drawRoundRect(barRect, 6f, 6f, fillPaint)
+        fillPaint.color = COLOR_BAR_TRACK
+        canvas.drawRoundRect(fuelBarRect, 6f, 6f, fillPaint)
         if (fuelPct > 0f) {
-            tempRect.set(barRect.left, barRect.top, barRect.left + barRect.width() * fuelPct, barRect.bottom)
-            fillPaint.color = Color.parseColor("#4CE0B3")
+            tempRect.set(
+                fuelBarRect.left,
+                fuelBarRect.top,
+                fuelBarRect.left + fuelBarRect.width() * fuelPct,
+                fuelBarRect.bottom,
+            )
+            fillPaint.color = COLOR_FUEL_FILL
             canvas.drawRoundRect(tempRect, 6f, 6f, fillPaint)
         }
     }
@@ -425,17 +546,16 @@ internal class Kx11DualWingClusterView(
 
     private fun drawGlassCard(canvas: Canvas, rect: RectF) {
         fillPaint.shader = null
-        fillPaint.color = Color.parseColor("#CC111927")
+        fillPaint.color = COLOR_GLASS_FILL
         canvas.drawRoundRect(rect, 24f, 24f, fillPaint)
-        strokePaint.color = Color.parseColor("#3367B7FF")
+        strokePaint.color = COLOR_GLASS_STROKE
         strokePaint.strokeWidth = 2f
         canvas.drawRoundRect(rect, 24f, 24f, strokePaint)
     }
 
     /** 1-minute pixel calibration grid (Document Section 4.3). */
     private fun drawCalibrationGrid(canvas: Canvas) {
-        // 100px fine gray grid
-        strokePaint.color = Color.parseColor("#66CCCCCC")
+        strokePaint.color = COLOR_GRID_LINE
         strokePaint.strokeWidth = 1.5f
         var x = 100f
         while (x < Kx11ClusterSafeArea.WIDTH) {
@@ -450,7 +570,6 @@ internal class Kx11DualWingClusterView(
             y += 100f
         }
 
-        // 4 semi-transparent (25% alpha) colored exclusion boxes
         drawExclusionBox(canvas, Kx11ClusterSafeArea.TOP_BANNER, 0x40FF3B30, "TOP BAN 0..135")
         drawExclusionBox(canvas, Kx11ClusterSafeArea.BOTTOM_BANNER, 0x40007AFF, "BOTTOM BAN 615..720")
         drawExclusionBox(canvas, Kx11ClusterSafeArea.CENTER_ADAS_STAGE, 0x4034C759, "ADAS 680..1240")
@@ -470,5 +589,12 @@ internal class Kx11DualWingClusterView(
     companion object {
         const val RIGHT_TOP_FADE_MS = 250L
         const val RIGHT_TOP_RESTORE_DELAY_MS = 2_000L
+        private const val COLOR_ART_PLACEHOLDER = 0xFF182235.toInt()
+        private const val COLOR_BAR_TRACK = 0xFF243248.toInt()
+        private const val COLOR_MEDIA_PROGRESS = 0xFF67B7FF.toInt()
+        private const val COLOR_FUEL_FILL = 0xFF4CE0B3.toInt()
+        private const val COLOR_GLASS_FILL = 0xCC111927.toInt()
+        private const val COLOR_GLASS_STROKE = 0x3367B7FF
+        private const val COLOR_GRID_LINE = 0x66CCCCCC
     }
 }

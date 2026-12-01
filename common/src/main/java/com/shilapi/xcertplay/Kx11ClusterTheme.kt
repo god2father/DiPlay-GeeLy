@@ -11,14 +11,17 @@ internal enum class Kx11ClusterTheme(
     val id: String,
     val titleRes: Int,
 ) {
+    DUAL_WING_FUSION("dual_wing_fusion", R.string.kx11_theme_dual_wing_fusion),
     SINGER_HERITAGE("singer_heritage", R.string.kx11_theme_singer_heritage),
     PORSCHE_911("porsche_911", R.string.kx11_theme_porsche_911),
     ROLLS_ROYCE("rolls_royce", R.string.kx11_theme_rolls_royce),
     SAAB_NIGHT_PANEL("saab_night_panel", R.string.kx11_theme_saab_night_panel);
 
+    val isDualWing: Boolean get() = this == DUAL_WING_FUSION
+
     companion object {
         fun fromId(raw: String?): Kx11ClusterTheme =
-            entries.firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: SINGER_HERITAGE
+            entries.firstOrNull { it.id.equals(raw, ignoreCase = true) } ?: DUAL_WING_FUSION
     }
 }
 
@@ -48,7 +51,7 @@ internal object Kx11ClusterThemeSettings {
     }
 
     fun selectedTheme(context: Context): Kx11ClusterTheme =
-        Kx11ClusterTheme.fromId(prefs(context).getString(KEY_THEME_ID, Kx11ClusterTheme.SINGER_HERITAGE.id))
+        Kx11ClusterTheme.fromId(prefs(context).getString(KEY_THEME_ID, Kx11ClusterTheme.DUAL_WING_FUSION.id))
 
     fun setSelectedTheme(context: Context, theme: Kx11ClusterTheme) {
         prefs(context).edit().putString(KEY_THEME_ID, theme.id).apply()

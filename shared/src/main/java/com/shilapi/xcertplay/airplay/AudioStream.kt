@@ -94,6 +94,7 @@ class AudioStream(
         val stats = StreamReceiveStats("audio type=$streamType", onDiagnostic)
         val reorder = if (streamType == REALTIME_MEDIA_STREAM_TYPE) RtpAudioReorderBuffer() else null
         val buffer = ByteArray(DATAGRAM_BYTES)
+        val packet = DatagramPacket(buffer, buffer.size)
         var lastTimeout = 0
         fun deliver(rtp: ByteArray, sample: Int) {
             if (!started) {
@@ -104,12 +105,22 @@ class AudioStream(
         }
         try {
             while (!closed.get()) {
-                val desiredTimeout = if (reorder?.hasPending() == true) REORDER_POLL_TIMEOUT_MS else 0
+                val deadlineNs = reorder?.nextDeadlineNs()
+                val desiredTimeout = if (deadlineNs != null) {
+                    val remainingMs = (deadlineNs - System.nanoTime() + 999_999L) / 1_000_000L
+                    if (remainingMs <= 0L) {
+                        reorder.drainExpired(System.nanoTime(), ::deliver)
+                        continue
+                    }
+                    remainingMs.toInt().coerceIn(1, REORDER_POLL_TIMEOUT_MS)
+                } else {
+                    0
+                }
                 if (desiredTimeout != lastTimeout) {
                     runCatching { socket.soTimeout = desiredTimeout }
                     lastTimeout = desiredTimeout
                 }
-                val packet = DatagramPacket(buffer, buffer.size)
+                packet.setData(buffer, 0, buffer.size)
                 try {
                     stats.reading()
                     socket.receive(packet)
@@ -142,6 +153,7 @@ class AudioStream(
                         null,
                         IOException("audio packet shorter than RTP header plus tail"),
                     )
+                    reorder?.drainExpired(System.nanoTime(), ::deliver)
                     stats.processed()
                     continue
                 }
@@ -166,6 +178,7 @@ class AudioStream(
                         )
                     }
                     listener.onPacket(wire, null, sample, error)
+                    reorder?.drainExpired(System.nanoTime(), ::deliver)
                     stats.processed()
                     continue
                 }
@@ -194,10 +207,11 @@ class AudioStream(
                 stats.processed()
             }
         } finally {
-            if (reorder != null && (reorder.reorderedPackets > 0L || reorder.duplicatesDropped > 0L)) {
+            if (reorder != null && (reorder.reorderedPackets > 0L || reorder.duplicatesDropped > 0L || reorder.resyncCount > 0L)) {
                 onDiagnostic(
                     "Audio reorder stats type=$streamType reordered=${reorder.reorderedPackets} " +
-                        "duplicatesDropped=${reorder.duplicatesDropped} gapFlushes=${reorder.gapFlushes}",
+                        "duplicatesDropped=${reorder.duplicatesDropped} gapFlushes=${reorder.gapFlushes} " +
+                        "resyncs=${reorder.resyncCount}",
                 )
             }
             stats.flush(ended = true)

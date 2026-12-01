@@ -21,12 +21,16 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /** Draws a cached dial face, a separately refreshed album panel, and damped live needles. */
-internal class Kx11ThemedClusterView(context: Context) : View(context) {
+internal class Kx11ThemedClusterView(
+    context: Context,
+    private val onGearSafetyChanged: (Kx11GearSafety) -> Unit = {},
+) : View(context) {
     private val telemetry: Kx11VehicleTelemetryClient = Kx11VehicleTelemetryClient(context) {
         post(refreshTelemetry)
     }
     private var stopThemeObserve: (() -> Unit)? = null
     private var stopMusicObserve: (() -> Unit)? = null
+    private var lastGearSafety: Kx11GearSafety = Kx11GearSafety.UNKNOWN
 
     private var theme: Kx11ClusterTheme = Kx11ClusterThemeSettings.selectedTheme(context)
     private var music = ClusterMusicState.Snapshot()
@@ -63,20 +67,29 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
     private var lastReserve = -1
     private var lastGear = ""
     private val refreshTelemetry: Runnable = Runnable {
+        val safety = telemetry.snapshot()?.gearSafety ?: Kx11GearSafety.UNKNOWN
+        if (safety != lastGearSafety) {
+            lastGearSafety = safety
+            onGearSafetyChanged(safety)
+        }
         if (attached && isShown) {
             wakeAnimation()
             armExpiry()
         }
     }
     private val expireTelemetry: Runnable = Runnable {
-        if (telemetry.snapshot() == null) invalidate() else armExpiry()
+        invalidate()
     }
 
     private fun armExpiry() {
         removeCallbacks(expireTelemetry)
-        telemetry.snapshot()?.let {
-            val remaining = it.updatedAtMs + Kx11VehicleTelemetryClient.MAX_AGE_MS - SystemClock.elapsedRealtime()
-            postDelayed(expireTelemetry, remaining.coerceAtLeast(1L))
+        val snap = telemetry.snapshot() ?: return
+        if (!snap.speedValid || snap.stationaryParked) return
+        val remaining = snap.updatedAtMs + Kx11VehicleTelemetryClient.MAX_AGE_MS - SystemClock.elapsedRealtime()
+        if (remaining > 0L) {
+            postDelayed(expireTelemetry, remaining)
+        } else {
+            invalidate()
         }
     }
 
@@ -231,7 +244,7 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
         }
 
         // Dynamic layer: only needles and live numeric readouts (ultra-fast per-frame pass)
-        val snap = telemetry.snapshot()
+        val snap = telemetry.snapshot()?.takeIf { it.isSpeedFreshAt(SystemClock.elapsedRealtime()) }
         canvas.save()
         canvas.scale(width / BASE_W, height / BASE_H)
         if (snap == null) {
@@ -245,9 +258,10 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
                 textPaint.typeface = Typeface.MONOSPACE
                 textPaint.textSize = 20f
                 textPaint.color = Color.LTGRAY
-                canvas.drawText("≈ RPM", RIGHT_CX, DIAL_CY + 148f, textPaint)
+                canvas.drawText("RPM --", RIGHT_CX, DIAL_CY + 148f, textPaint)
             }
             when (theme) {
+                Kx11ClusterTheme.DUAL_WING_FUSION,
                 Kx11ClusterTheme.SINGER_HERITAGE -> drawSingerDynamic(canvas, snap)
                 Kx11ClusterTheme.PORSCHE_911 -> drawPorscheDynamic(canvas, snap)
                 Kx11ClusterTheme.ROLLS_ROYCE -> drawRollsDynamic(canvas, snap)
@@ -285,6 +299,7 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
 
     private fun drawStaticLayer(canvas: Canvas) {
         when (theme) {
+            Kx11ClusterTheme.DUAL_WING_FUSION,
             Kx11ClusterTheme.SINGER_HERITAGE -> drawSingerStatic(canvas)
             Kx11ClusterTheme.PORSCHE_911 -> drawPorscheStatic(canvas)
             Kx11ClusterTheme.ROLLS_ROYCE -> drawRollsStatic(canvas)
@@ -332,6 +347,7 @@ internal class Kx11ThemedClusterView(context: Context) : View(context) {
     }
 
     private fun accentColor(): Int = when (theme) {
+        Kx11ClusterTheme.DUAL_WING_FUSION -> Color.rgb(103, 183, 255)
         Kx11ClusterTheme.SINGER_HERITAGE -> Color.rgb(74, 222, 128)
         Kx11ClusterTheme.PORSCHE_911 -> Color.rgb(250, 204, 21)
         Kx11ClusterTheme.ROLLS_ROYCE -> Color.rgb(214, 185, 130)

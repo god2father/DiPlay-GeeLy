@@ -7439,10 +7439,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private val FOCUS_RING get() = palette.focusRing
 
     private fun showKx11ClusterProbeLabDialog() {
+        val labSessionToken = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.beginLabSession()
         val dialogCtx = appDialogContext()
         val body = column().apply { setPadding(dp(20), dp(12), dp(20), dp(12)) }
         val output = TextView(dialogCtx).apply {
-            text = "点击下方按钮按顺序验证方案 1 / 2 / 3 或车况转速自检（结果自动写入 App 私有日志，不受系统 ERROR 日志过滤影响）。"
+            text = getString(R.string.kx11_cluster_lab_intro)
             textSize = 13f
             setTextColor(TEXT)
             typeface = Typeface.MONOSPACE
@@ -7456,32 +7457,49 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 output.text = "${output.text}\n\n$line"
             }
         }
-        body.addView(button("测试 3A（方案 1）：申请导航焦点 + Cluster Activity", false) {
-            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.requestNavigationFocus(
-                this,
-                onGranted = { appendResult("[Plan 1] 导航焦点已授予 (onAppFocusOwnershipGranted)") },
-                onLost = { appendResult("[Plan 1] 导航焦点被原厂回收 (onAppFocusOwnershipLost)") },
-            )
-            appendResult(res)
+        body.addView(button(getString(R.string.kx11_cluster_lab_plan1_btn), false) {
+            appendResult(getString(R.string.kx11_cluster_lab_plan1_running))
+            com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.requestNavigationFocusAsync(
+                context = this,
+                sessionToken = labSessionToken,
+                onGranted = { appendResult(getString(R.string.kx11_cluster_lab_plan1_granted)) },
+                onLost = { appendResult(getString(R.string.kx11_cluster_lab_plan1_lost)) },
+            ) { res ->
+                appendResult(res)
+            }
         }, matchButton(0, 52))
-        body.addView(button("测试 3B（方案 2）：AdaptAPI 常量枚举与全模式探测", false) {
-            appendResult("[Plan 2] 正在连接 AdaptAPI 并枚举模式常量...")
-            com.shilapi.xcertplay.hud.Kx11DimMenuController.probeAllModes(this) { report ->
+        body.addView(button(getString(R.string.kx11_cluster_lab_plan2_btn), false) {
+            appendResult(getString(R.string.kx11_cluster_lab_plan2_running))
+            com.shilapi.xcertplay.hud.Kx11DimMenuController.probeAllModes(
+                context = this,
+                onStep = { stepLine -> appendResult(stepLine) },
+            ) { report ->
                 appendResult(report)
             }
         }, matchButton(8, 52))
-        body.addView(button("测试 3C（方案 3）：直接投递 Activity 到 Display 4", false) {
-            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.launchClusterActivityOnDisplay4(this)
+        body.addView(button(getString(R.string.kx11_cluster_lab_plan3_btn), false) {
+            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.launchClusterActivityOnDisplay4(
+                this,
+                labSessionToken,
+            )
             appendResult(res)
         }, matchButton(8, 52))
-        body.addView(button("阶段 2 车况自检：档位 + 5秒转速订阅 + VENDOR + ISensor", false) {
-            appendResult("[Telemetry] 正在订阅 0x11600305（5秒）并扫描 VHAL/ISensor，此时可挂 P 档轻踩油门至 2000rpm...")
+        body.addView(button(getString(R.string.kx11_cluster_lab_telemetry_btn), false) {
+            appendResult(getString(R.string.kx11_cluster_lab_telemetry_running))
             Kx11TelemetryDiagnostics.runFullProbe(this) { report ->
                 appendResult(report)
             }
         }, matchButton(8, 52))
-        body.addView(button("全屏拓扑探测：核验 Display 1 (800×480 HUD) 与 Display 3/4", false) {
+        body.addView(button(getString(R.string.kx11_cluster_lab_displays_btn), false) {
             val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.probeAllDisplays(this)
+            appendResult(res)
+        }, matchButton(8, 52))
+        body.addView(button(getString(R.string.kx11_cluster_lab_reset_btn), false) {
+            val res = com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.restoreClusterDefaults(
+                context = this,
+                sessionToken = labSessionToken,
+                onComplete = { finalStatus -> appendResult(finalStatus) },
+            )
             appendResult(res)
         }, matchButton(8, 52))
         body.addView(output, LinearLayout.LayoutParams(
@@ -7489,11 +7507,15 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { topMargin = dp(12) })
 
-        appDialogBuilder()
+        val dialog = appDialogBuilder()
             .setTitle(getString(R.string.kx11_cluster_lab_title))
             .setView(ScrollView(dialogCtx).apply { addView(body) })
             .setPositiveButton(android.R.string.ok, null)
-            .show()
+            .create()
+        dialog.setOnDismissListener {
+            com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.endLabSession(this, labSessionToken)
+        }
+        dialog.show()
     }
 
     companion object {

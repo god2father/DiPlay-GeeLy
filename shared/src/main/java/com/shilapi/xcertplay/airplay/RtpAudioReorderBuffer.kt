@@ -1,26 +1,27 @@
 package com.shilapi.xcertplay.airplay
 
 /**
- * Lightweight 16-bit RTP sequence reorder and deduplication buffer for realtime wireless UDP music
+ * Zero-boxing 16-bit RTP sequence reorder and deduplication buffer for realtime wireless UDP music
  * (`streamType == 102`).
  *
- * On automotive Wi-Fi SoftAP links (such as KX11_A2 `uap0`), bursts of UDP music packets regularly
- * arrive out of order (1–14 packets ahead followed milliseconds later by the earlier packets).
- * Passing out-of-order frames directly into the AAC-LC decoder produces audible ~40–300 ms stutters
- * even when zero packets are actually lost.
+ * Uses a fixed 64-slot ring array (`SLOT_COUNT = 64 > DEFAULT_MAX_SPAN = 32`) indexed by
+ * `seq and SLOT_MASK` to eliminate HashMap boxing and per-packet scanning allocations on the
+ * audio receive hot path.
  *
  * Design guarantees:
+ * - Always drains expired gaps BEFORE accepting a newly arrived packet so late predecessors arriving
+ *   after [holdTimeoutNs] (default 120 ms) are dropped instead of being replayed past deadline.
  * - Zero added latency for in-order packets (`seq == expectedSeq` emits immediately).
  * - Duplicate / already-emitted sequence numbers are dropped silently instead of replaying audio.
- * - Keyed by absolute 16-bit RTP sequence number so partial gaps and timeouts never shift or drop
- *   buffered successors.
- * - Out-of-order packets wait at most [holdTimeoutNs] (default 120 ms) or [maxSpan] packets before
- *   advancing past a genuine packet loss so playback never stalls.
+ * - Any single jump beyond [maxSpan] (including `maxSpan < delta <= maxJump` and far jumps) requires
+ *   two consecutive packets (`seq`, `seq + 1`) within [resyncCandidateTtlNs] before advancing/resyncing,
+ *   so a single stray/corrupt packet can never force-skip an active in-order stream or splice epochs.
  */
 internal class RtpAudioReorderBuffer(
     private val holdTimeoutNs: Long = DEFAULT_HOLD_TIMEOUT_NS,
     private val maxSpan: Int = DEFAULT_MAX_SPAN,
     private val maxJump: Int = DEFAULT_MAX_JUMP,
+    private val resyncCandidateTtlNs: Long = DEFAULT_RESYNC_CANDIDATE_TTL_NS,
 ) {
     internal class Packet(
         val sequence: Int,
@@ -31,9 +32,14 @@ internal class RtpAudioReorderBuffer(
 
     private var initialized = false
     private var expectedSeq = 0
-    // Keyed by absolute 16-bit RTP sequence number (0..65535). Never exceeds maxSpan entries.
-    private val pending = HashMap<Int, Packet>(64)
+
+    // Fixed power-of-two ring indexed by `seq and SLOT_MASK`. Always holds <= maxSpan (< 64) entries.
+    private val slots = arrayOfNulls<Packet>(SLOT_COUNT)
+    private var pendingCount = 0
     private var oldestPendingNs = 0L
+
+    // Two-packet confirmation state with TTL for jumps exceeding maxSpan or sequence restarts.
+    private var resyncCandidate: Packet? = null
 
     var reorderedPackets: Long = 0L
         private set
@@ -41,8 +47,13 @@ internal class RtpAudioReorderBuffer(
         private set
     var gapFlushes: Long = 0L
         private set
+    var resyncCount: Long = 0L
+        private set
 
-    fun hasPending(): Boolean = pending.isNotEmpty()
+    fun hasPending(): Boolean = pendingCount > 0
+
+    /** Absolute monotonic deadline (`System.nanoTime()`) for the oldest buffered packet, or `null`. */
+    fun nextDeadlineNs(): Long? = if (pendingCount > 0) oldestPendingNs + holdTimeoutNs else null
 
     /**
      * Submits one decrypted RTP packet and invokes [emit] for every packet ready to play in exact
@@ -63,55 +74,102 @@ internal class RtpAudioReorderBuffer(
             return
         }
 
+        // Enforce 120 ms hold deadline BEFORE evaluating the newly arrived packet so an overdue
+        // predecessor cannot bypass expiration and replay past deadline.
+        drainExpired(nowNs, emit)
+        expireStaleResyncCandidate(nowNs)
+
         val delta = seqDelta(expectedSeq, seq)
+        if (delta in -maxJump..maxSpan) {
+            resyncCandidate = null
+        }
+
         when {
             delta == 0 -> {
                 emit(rtp, sample)
                 expectedSeq = (expectedSeq + 1) and SEQ_MASK
                 drainContiguous(emit)
-                drainExpired(nowNs, emit)
             }
-            delta < 0 -> {
-                if (-delta > maxJump) {
-                    // Sender restarted its RTP sequence space; flush pending and resync cleanly.
-                    flushAllPending(emit)
-                    expectedSeq = (seq + 1) and SEQ_MASK
-                    emit(rtp, sample)
-                } else {
+            delta in -maxJump..-1 -> {
+                duplicatesDropped++
+            }
+            delta in 1..maxSpan -> {
+                // Normal in-window out-of-order future packet.
+                val slotIdx = seq and SLOT_MASK
+                val existing = slots[slotIdx]
+                if (existing != null && existing.sequence == seq) {
                     duplicatesDropped++
+                    return
                 }
-            }
-            delta > maxJump -> {
-                // Large forward jump (stream restart / seek): flush pending and resync.
-                flushAllPending(emit)
-                expectedSeq = (seq + 1) and SEQ_MASK
-                emit(rtp, sample)
+                while (pendingCount > 0 && slots[seq and SLOT_MASK] != null) {
+                    advanceToNextPending(emit)
+                    val newDelta = seqDelta(expectedSeq, seq)
+                    if (newDelta <= 0) {
+                        if (newDelta == 0) {
+                            emit(rtp, sample)
+                            expectedSeq = (expectedSeq + 1) and SEQ_MASK
+                            drainContiguous(emit)
+                        } else {
+                            duplicatesDropped++
+                        }
+                        return
+                    }
+                }
+                if (pendingCount == 0 || nowNs < oldestPendingNs) {
+                    oldestPendingNs = nowNs
+                }
+                slots[seq and SLOT_MASK] = Packet(seq, rtp, sample, nowNs)
+                pendingCount++
+                reorderedPackets++
             }
             else -> {
-                // Out-of-order future packet (delta in 1..maxJump).
-                if (pending.containsKey(seq)) {
-                    duplicatesDropped++
-                } else {
-                    if (pending.isEmpty() || nowNs < oldestPendingNs) {
-                        oldestPendingNs = nowNs
-                    }
-                    pending[seq] = Packet(seq, rtp, sample, nowNs)
-                    reorderedPackets++
-                }
-                while (pending.isNotEmpty() && maxPendingDelta() > maxSpan) {
-                    advanceToNextPending(emit)
-                }
-                drainExpired(nowNs, emit)
+                // Any jump beyond maxSpan (including delta == maxSpan + 1) or backward jump
+                // (< -maxJump) requires two consecutive packets within TTL before advancing or
+                // resyncing so NO single stray packet (e.g. 10 -> 12 -> 44 -> 11) can ever skip
+                // a live in-order packet.
+                handleResyncCandidate(seq, rtp, sample, nowNs, emit)
             }
+        }
+    }
+
+    private fun handleResyncCandidate(
+        seq: Int,
+        rtp: ByteArray,
+        sample: Int,
+        nowNs: Long,
+        emit: (rtp: ByteArray, sample: Int) -> Unit,
+    ) {
+        val candidate = resyncCandidate
+        if (candidate != null &&
+            nowNs - candidate.arrivedNs in 0..resyncCandidateTtlNs &&
+            seq == ((candidate.sequence + 1) and SEQ_MASK)
+        ) {
+            resyncCandidate = null
+            clearPending()
+            resyncCount++
+            expectedSeq = (seq + 1) and SEQ_MASK
+            emit(candidate.rtp, candidate.sample)
+            emit(rtp, sample)
+        } else {
+            if (candidate != null) duplicatesDropped++
+            resyncCandidate = Packet(seq, rtp, sample, nowNs)
+        }
+    }
+
+    private fun expireStaleResyncCandidate(nowNs: Long) {
+        val candidate = resyncCandidate ?: return
+        if (nowNs - candidate.arrivedNs > resyncCandidateTtlNs || nowNs < candidate.arrivedNs) {
+            resyncCandidate = null
+            duplicatesDropped++
         }
     }
 
     /**
      * Advances past a genuinely lost packet once the oldest buffered successor has waited at least
-     * [holdTimeoutNs].
+     * [holdTimeoutNs]. Safe to call on every receive path (including bad/short/duplicate packets).
      */
     fun drainExpired(nowNs: Long, emit: (rtp: ByteArray, sample: Int) -> Unit) {
-        while (pending.isNotEmpty() && nowNs - oldestPendingNs >= holdTimeoutNs) {
+        while (pendingCount > 0 && nowNs - oldestPendingNs >= holdTimeoutNs) {
             advanceToNextPending(emit)
         }
     }
@@ -119,17 +177,17 @@ internal class RtpAudioReorderBuffer(
     private fun advanceToNextPending(emit: (rtp: ByteArray, sample: Int) -> Unit) {
         var minDelta = Int.MAX_VALUE
         var nextSeq = -1
-        val stale = ArrayList<Int>()
-        for ((seq, _) in pending) {
-            val d = seqDelta(expectedSeq, seq)
+        for (i in 0 until SLOT_COUNT) {
+            val pkt = slots[i] ?: continue
+            val d = seqDelta(expectedSeq, pkt.sequence)
             if (d < 0) {
-                stale.add(seq)
+                slots[i] = null
+                pendingCount--
             } else if (d < minDelta) {
                 minDelta = d
-                nextSeq = seq
+                nextSeq = pkt.sequence
             }
         }
-        for (s in stale) pending.remove(s)
         if (nextSeq < 0) {
             recomputeOldestPendingNs()
             return
@@ -141,8 +199,12 @@ internal class RtpAudioReorderBuffer(
 
     private fun drainContiguous(emit: (rtp: ByteArray, sample: Int) -> Unit) {
         var drained = false
-        while (true) {
-            val next = pending.remove(expectedSeq) ?: break
+        while (pendingCount > 0) {
+            val slotIdx = expectedSeq and SLOT_MASK
+            val next = slots[slotIdx]
+            if (next == null || next.sequence != expectedSeq) break
+            slots[slotIdx] = null
+            pendingCount--
             emit(next.rtp, next.sample)
             expectedSeq = (expectedSeq + 1) and SEQ_MASK
             drained = true
@@ -152,32 +214,21 @@ internal class RtpAudioReorderBuffer(
         }
     }
 
-    private fun maxPendingDelta(): Int {
-        var maxD = 0
-        for (seq in pending.keys) {
-            val d = seqDelta(expectedSeq, seq)
-            if (d > maxD) maxD = d
-        }
-        return maxD
-    }
-
-    private fun flushAllPending(emit: (rtp: ByteArray, sample: Int) -> Unit) {
-        if (pending.isEmpty()) return
-        val ordered = pending.values.sortedBy { seqDelta(expectedSeq, it.sequence) }
-        pending.clear()
+    private fun clearPending() {
+        if (pendingCount == 0) return
+        slots.fill(null)
+        pendingCount = 0
         oldestPendingNs = 0L
-        for (pkt in ordered) {
-            emit(pkt.rtp, pkt.sample)
-        }
     }
 
     private fun recomputeOldestPendingNs() {
-        if (pending.isEmpty()) {
+        if (pendingCount == 0) {
             oldestPendingNs = 0L
             return
         }
         var oldest = Long.MAX_VALUE
-        for (pkt in pending.values) {
+        for (i in 0 until SLOT_COUNT) {
+            val pkt = slots[i] ?: continue
             if (pkt.arrivedNs < oldest) oldest = pkt.arrivedNs
         }
         oldestPendingNs = if (oldest == Long.MAX_VALUE) 0L else oldest
@@ -187,6 +238,9 @@ internal class RtpAudioReorderBuffer(
         const val DEFAULT_HOLD_TIMEOUT_NS = 120_000_000L // 120 ms — well inside 300–1000 ms music buffer
         const val DEFAULT_MAX_SPAN = 32
         const val DEFAULT_MAX_JUMP = 256
+        const val DEFAULT_RESYNC_CANDIDATE_TTL_NS = 500_000_000L
+        private const val SLOT_COUNT = 64
+        private const val SLOT_MASK = SLOT_COUNT - 1
         private const val SEQ_MASK = 0xffff
 
         /** Signed 16-bit RTP sequence difference `seq - expected` in `[-32768, 32767]`. */

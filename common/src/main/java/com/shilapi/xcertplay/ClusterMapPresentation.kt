@@ -43,6 +43,8 @@ internal class ClusterMapPresentation(
     display: Display,
     private val theme: DiLink51ClusterLayout.Theme = DiLink51ClusterLayout.theme(context),
     val kx11Themed: Boolean = false,
+    val kx11DualWing: Boolean = kx11Themed && Kx11ClusterThemeSettings.selectedTheme(context).isDualWing,
+    private val onKx11VisibilityChanged: (Boolean) -> Unit = {},
     private val onSurface: (Surface?) -> Unit,
 ) : Presentation(context, display) {
     // The placeholder until the map arrives: a small spinner.
@@ -50,6 +52,15 @@ internal class ClusterMapPresentation(
     private var turnCardView: ClusterTurnCardView? = null
     private var videoView: View? = null
     private var kx11DualWingView: Kx11DualWingClusterView? = null
+    private var kx11ThemedView: Kx11ThemedClusterView? = null
+    private val kx11SafetyGated: Boolean = kx11Themed || Kx11ClusterDisplay.supported()
+    private var kx11PlainSafetyTelemetry: Kx11VehicleTelemetryClient? = null
+    private var kx11PlainLastGearSafety: Kx11GearSafety = Kx11GearSafety.UNKNOWN
+    private val kx11VisibilityGate = Kx11ClusterVisibilityGate(
+        gearSafety = Kx11GearSafety.UNKNOWN,
+        focusOwned = true,
+        hostVisible = true,
+    )
     val dimWindowToken = Any()
     private var kx11MapHasFrame = false
     private var kx11NaviActive = false
@@ -171,9 +182,20 @@ internal class ClusterMapPresentation(
             visibility = if (streamActive) View.GONE else View.VISIBLE
         }
         setContentView(root)
+        if (kx11SafetyGated) {
+            applyKx11WindowVisibility(notify = false)
+        }
     }
 
     private fun createKx11ThemedContent() {
+        if (kx11DualWing) {
+            createKx11DualWingContent()
+        } else {
+            createKx11ClassicThemedContent()
+        }
+    }
+
+    private fun createKx11DualWingContent() {
         // Fill the entire 1920x720 Display 4 canvas seamlessly; QNX hardware overlays float above.
         window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.parseColor("#05070B")))
@@ -217,13 +239,111 @@ internal class ClusterMapPresentation(
             }
         }
         root.addView(texture, FrameLayout.LayoutParams(-1, -1))
-        val view = Kx11DualWingClusterView(context) { inReverse ->
-            // Safety auto-yield: immediately hide Display 4 on reverse gear so 360 camera is never contested.
-            setMapVisible(!inReverse)
+        val view = Kx11DualWingClusterView(context) { safety ->
+            setKx11GearSafety(safety)
         }
         kx11DualWingView = view
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
+        applyKx11WindowVisibility(notify = false)
+    }
+
+    private fun createKx11ClassicThemedContent() {
+        // Keep classic 4 themed gauges strictly inside the factory safe-area bands.
+        val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
+        val canvasHeight = safe.bottom - safe.top
+        val canvasWidth = minOf(safe.right - safe.left, canvasHeight * Kx11ClusterDisplay.STREAM_WIDTH / Kx11ClusterDisplay.STREAM_HEIGHT)
+        window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setGravity(Gravity.TOP or Gravity.LEFT)
+            attributes = attributes.apply {
+                x = safe.left + (safe.right - safe.left - canvasWidth) / 2
+                y = safe.top
+                width = canvasWidth
+                height = canvasHeight
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
+        }
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        val view = Kx11ThemedClusterView(context) { safety ->
+            setKx11GearSafety(safety)
+        }
+        val stageLeft = kotlin.math.floor(Kx11ThemedClusterView.STAGE_LEFT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
+        val stageTop = kotlin.math.floor(Kx11ThemedClusterView.STAGE_TOP * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
+        val stageRight = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_RIGHT * canvasWidth / Kx11ThemedClusterView.BASE_W).toInt()
+        val stageBottom = kotlin.math.ceil(Kx11ThemedClusterView.STAGE_BOTTOM * canvasHeight / Kx11ThemedClusterView.BASE_H).toInt()
+        val mapWidth = (stageRight - stageLeft).coerceAtLeast(1)
+        val mapHeight = (stageBottom - stageTop).coerceAtLeast(1)
+        val texture = TextureView(context)
+        fun applyCenterCrop(viewW: Int, viewH: Int) {
+            if (viewW <= 0 || viewH <= 0) return
+            val (sx, sy) = kx11CenterCropScale(viewW, viewH)
+            texture.setTransform(Matrix().apply {
+                setScale(sx, sy, viewW / 2f, viewH / 2f)
+            })
+        }
+        texture.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(buffer: SurfaceTexture, w: Int, h: Int) {
+                buffer.setDefaultBufferSize(Kx11ClusterDisplay.STREAM_WIDTH, Kx11ClusterDisplay.STREAM_HEIGHT)
+                applyCenterCrop(w, h)
+                kx11MapHasFrame = false
+                outputSurface = Surface(buffer).also(onSurface)
+            }
+            override fun onSurfaceTextureSizeChanged(buffer: SurfaceTexture, w: Int, h: Int) {
+                applyCenterCrop(w, h)
+            }
+            override fun onSurfaceTextureUpdated(buffer: SurfaceTexture) {
+                if (kx11NaviActive && streamActive && !kx11MapHasFrame) {
+                    kx11MapHasFrame = true
+                    updateKx11Map()
+                }
+            }
+            override fun onSurfaceTextureDestroyed(buffer: SurfaceTexture): Boolean {
+                kx11MapHasFrame = false
+                updateKx11Map()
+                onSurface(null)
+                outputSurface?.release()
+                outputSurface = null
+                return true
+            }
+        }
+        val mapParams = FrameLayout.LayoutParams(mapWidth, mapHeight, Gravity.TOP or Gravity.LEFT).apply {
+            leftMargin = stageLeft
+            topMargin = stageTop
+        }
+        root.addView(texture, mapParams)
+        kx11ThemedView = view
+        root.addView(view, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+        applyKx11WindowVisibility(notify = false)
+    }
+
+    fun setKx11GearSafety(safety: Kx11GearSafety) {
+        if (!kx11SafetyGated) return
+        kx11VisibilityGate.updateGearSafety(safety)
+        applyKx11WindowVisibility(notify = true)
+    }
+
+    fun setKx11FocusOwned(owned: Boolean) {
+        if (!kx11SafetyGated) return
+        kx11VisibilityGate.updateFocusOwned(owned)
+        applyKx11WindowVisibility(notify = true)
+    }
+
+    private fun applyKx11WindowVisibility(notify: Boolean) {
+        val visible = kx11VisibilityGate.isVisible
+        val changed = mapVisible != visible
+        mapVisible = visible
+        window?.let { window ->
+            val alpha = if (visible) 1f else 0f
+            if (window.attributes.alpha != alpha) window.attributes = window.attributes.apply { this.alpha = alpha }
+        }
+        if (notify && changed) {
+            onKx11VisibilityChanged(visible)
+        }
     }
 
     fun setKx11NavigationActive(active: Boolean) {
@@ -235,11 +355,24 @@ internal class ClusterMapPresentation(
     }
 
     private fun updateKx11Map() {
-        kx11DualWingView?.setFullMapMode(kx11NaviActive && streamActive && kx11MapHasFrame)
+        val showMap = kx11NaviActive && streamActive && kx11MapHasFrame
+        kx11DualWingView?.setFullMapMode(showMap)
+        kx11ThemedView?.setMapActive(showMap)
     }
 
     override fun onStart() {
         super.onStart()
+        if (!kx11Themed && kx11SafetyGated && kx11PlainSafetyTelemetry == null) {
+            val client = Kx11VehicleTelemetryClient(context) {
+                val safety = kx11PlainSafetyTelemetry?.snapshot()?.gearSafety ?: Kx11GearSafety.UNKNOWN
+                if (safety != kx11PlainLastGearSafety) {
+                    kx11PlainLastGearSafety = safety
+                    projectionHandler.post { setKx11GearSafety(safety) }
+                }
+            }
+            kx11PlainSafetyTelemetry = client
+            client.start()
+        }
         // On the Geely head unit the cluster keeps its factory layer over Android's display 2
         // until the DIM service is asked to project; the stock map does the same.
         if (!GeelyClusterDisplay.supported()) return
@@ -253,6 +386,8 @@ internal class ClusterMapPresentation(
     }
 
     override fun onStop() {
+        kx11PlainSafetyTelemetry?.stop()
+        kx11PlainSafetyTelemetry = null
         if (GeelyClusterDisplay.supported()) {
             projectionHandler.removeCallbacks(projectionTick)
             // Hand the projection back only while DiPlay still holds it. The switch is head-unit-wide
@@ -294,6 +429,11 @@ internal class ClusterMapPresentation(
 
     /** Window alpha hides the pixels without destroying the TextureView/decoder surface. */
     fun setMapVisible(visible: Boolean) {
+        if (kx11SafetyGated) {
+            kx11VisibilityGate.updateHostVisible(visible)
+            applyKx11WindowVisibility(notify = true)
+            return
+        }
         mapVisible = visible
         window?.let { window ->
             val alpha = if (visible) 1f else 0f

@@ -119,26 +119,137 @@ class RtpAudioReorderBufferTest {
     }
 
     @Test
-    fun `maxSpan overflow advances past missing packet cleanly`() {
+    fun `single packet at maxSpan plus one does not prematurely skip expected packet`() {
+        val buf = RtpAudioReorderBuffer(maxSpan = 32)
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(10, dummy(10), 10, 0L, emit)
+        buf.push(12, dummy(12), 12, 10_000_000L, emit)
+        // Packet 44 is delta=33 (maxSpan + 1) relative to expected 11: must NOT force-flush 12.
+        buf.push(44, dummy(44), 44, 20_000_000L, emit)
+        assertEquals(listOf(10), emitted)
+        assertTrue(buf.hasPending())
+
+        // Expected 11 arrives within hold timeout -> 11 and buffered 12 emit cleanly without loss.
+        buf.push(11, dummy(11), 11, 30_000_000L, emit)
+        assertEquals(listOf(10, 11, 12), emitted)
+        assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `two consecutive packets past maxSpan confirm advance cleanly`() {
         val buf = RtpAudioReorderBuffer(maxSpan = 4)
         val emitted = mutableListOf<Int>()
         val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
 
         buf.push(1, dummy(1), 1, 0L, emit)
-        // Packet 2 is lost; 3..6 arrive (delta for 6 is 4 == maxSpan).
         buf.push(3, dummy(3), 3, 10_000_000L, emit)
-        buf.push(4, dummy(4), 4, 20_000_000L, emit)
-        buf.push(6, dummy(6), 6, 30_000_000L, emit)
+        // Single packet 7 (delta 5 > maxSpan 4) is held as candidate, not flushing yet.
+        buf.push(7, dummy(7), 7, 20_000_000L, emit)
         assertEquals(listOf(1), emitted)
+        // Consecutive packet 8 confirms the new epoch and emits 7, 8 cleanly.
+        buf.push(8, dummy(8), 8, 30_000_000L, emit)
+        assertEquals(listOf(1, 7, 8), emitted)
+        assertEquals(1L, buf.resyncCount)
+        assertFalse(buf.hasPending())
+    }
 
-        // Packet 7 arrives (delta 5 > maxSpan 4): advances past missing 2, emits 3 & 4, keeps 6 & 7.
-        buf.push(7, dummy(7), 7, 40_000_000L, emit)
-        assertEquals(listOf(1, 3, 4), emitted)
+    @Test
+    fun `single wildly out-of-range packet does not resync or corrupt active stream`() {
+        val buf = RtpAudioReorderBuffer()
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(100, dummy(100), 100, 0L, emit)
+        buf.push(102, dummy(102), 102, 10_000_000L, emit)
+        // Single stray packet far outside maxJump (256) must NOT flush pending or resync.
+        buf.push(20_000, dummy(20_000), 20_000, 15_000_000L, emit)
+        assertEquals(listOf(100), emitted)
+        assertEquals(0L, buf.resyncCount)
         assertTrue(buf.hasPending())
 
-        // Packet 5 arrives -> drains 5, 6, 7.
-        buf.push(5, dummy(5), 5, 50_000_000L, emit)
-        assertEquals(listOf(1, 3, 4, 5, 6, 7), emitted)
+        // Normal missing packet 101 arrives -> stream continues seamlessly without 20_000.
+        buf.push(101, dummy(101), 101, 20_000_000L, emit)
+        assertEquals(listOf(100, 101, 102), emitted)
         assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `two consecutive packets in a new epoch resync cleanly and discard stale pending`() {
+        val buf = RtpAudioReorderBuffer()
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(100, dummy(100), 100, 0L, emit)
+        buf.push(102, dummy(102), 102, 10_000_000L, emit) // stale old-epoch pending packet
+        // Sender restarts sequence space at 5000, 5001.
+        buf.push(5000, dummy(5000), 5000, 20_000_000L, emit)
+        assertEquals(listOf(100), emitted)
+        buf.push(5001, dummy(5001), 5001, 30_000_000L, emit)
+        // Old pending 102 is discarded instead of splicing epochs; new epoch emits 5000, 5001.
+        assertEquals(listOf(100, 5000, 5001), emitted)
+        assertEquals(1L, buf.resyncCount)
+        assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `nextDeadlineNs tracks exact earliest hold deadline`() {
+        val buf = RtpAudioReorderBuffer(holdTimeoutNs = 120_000_000L)
+        val emit: (ByteArray, Int) -> Unit = { _, _ -> }
+
+        buf.push(10, dummy(10), 10, 1_000_000L, emit)
+        assertEquals(null, buf.nextDeadlineNs())
+
+        buf.push(12, dummy(12), 12, 50_000_000L, emit)
+        assertEquals(170_000_000L, buf.nextDeadlineNs())
+
+        buf.push(11, dummy(11), 11, 60_000_000L, emit)
+        assertEquals(null, buf.nextDeadlineNs())
+    }
+
+    @Test
+    fun `overdue predecessor arriving after holdTimeoutNs is dropped instead of replayed`() {
+        val buf = RtpAudioReorderBuffer(holdTimeoutNs = 120_000_000L)
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(10, dummy(10), 10, 0L, emit)
+        buf.push(12, dummy(12), 12, 1_000_000L, emit)
+        // Packet 11 arrives at 122 ms (past 121 ms deadline of packet 12): 12 must flush first and 11 dropped.
+        buf.push(11, dummy(11), 11, 122_000_000L, emit)
+        assertEquals(listOf(10, 12), emitted)
+        assertEquals(1L, buf.gapFlushes)
+        assertEquals(1L, buf.duplicatesDropped)
+        assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `single jump between maxSpan and maxJump does not force-skip active stream`() {
+        val buf = RtpAudioReorderBuffer(maxSpan = 32, maxJump = 256)
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(10, dummy(10), 10, 0L, emit)
+        // Single stray packet at delta=89 (maxSpan < delta <= maxJump) must not skip expected 11.
+        buf.push(100, dummy(100), 100, 10_000_000L, emit)
+        buf.push(11, dummy(11), 11, 20_000_000L, emit)
+        assertEquals(listOf(10, 11), emitted)
+        assertEquals(0L, buf.resyncCount)
+        assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `expired resync candidate beyond TTL does not trigger resync`() {
+        val buf = RtpAudioReorderBuffer(resyncCandidateTtlNs = 500_000_000L)
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(10, dummy(10), 10, 0L, emit)
+        buf.push(5000, dummy(5000), 5000, 10_000_000L, emit)
+        // 5001 arrives 600 ms later (beyond 500 ms TTL) -> treated as a new unconfirmed candidate, not resync.
+        buf.push(5001, dummy(5001), 5001, 610_000_000L, emit)
+        assertEquals(listOf(10), emitted)
+        assertEquals(0L, buf.resyncCount)
     }
 }

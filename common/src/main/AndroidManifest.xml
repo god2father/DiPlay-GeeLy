@@ -151,6 +151,7 @@
         <activity
             android:name="com.shilapi.xcertplay.cluster.DiPlayClusterActivity"
             android:exported="true"
+            android:permission="android.car.permission.CAR_INSTRUMENT_CLUSTER_CONTROL"
             android:launchMode="singleInstance"
             android:resizeableActivity="true"
             android:excludeFromRecents="true"

@@ -6,80 +6,319 @@ import android.content.Intent
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Display
 import com.shilapi.xcertplay.ClusterMapPresentation
 import com.shilapi.xcertplay.Kx11ClusterDisplay
+import com.shilapi.xcertplay.hud.Kx11DimMenuController
 import java.io.File
 import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * AAOS 11 Instrument Cluster focus & launch controller for 2025 Geely Xingyue L (KX11_A2).
  *
- * Implements:
- * - Plan 1 (AOSP Standard): Requests `CarAppFocusManager.APP_FOCUS_TYPE_NAVIGATION` so
- *   `android.car.cluster/.ClusterRenderingService` can bind/switch to [DiPlayClusterActivity].
- * - Plan 3 (Direct Multi-Display Activity): Launches [DiPlayClusterActivity] onto Display 4
- *   via `ActivityOptions.setLaunchDisplayId(displayId)`.
- * - Read-only Multi-Display Probe: Lists all Android displays (including Display 1 800x480 HUD
- *   and Display 3/4 1920x720 cluster channels) and checks `DISPLAY_CATEGORY_PRESENTATION`.
- * - Safety Auto-Yield: Invokes [onOwnershipLost] immediately whenever OEM navigation takes back
- *   navigation focus so Display 4 is cleanly released.
- *
- * Uses pure reflection against `/system/framework/android.car.jar` (declared `<uses-library
- * android:name="android.car" android:required="false" />`) so standard Android builds compile
- * cleanly without OEM stubs.
+ * Lock & threading invariants (zero MainLooper <-> ioWorker deadlock):
+ * - [tokenLock] is a pure in-memory lock protecting only session token state (never performs
+ *   Binder IPC, disk I/O, or calls into [Kx11DimMenuController]).
+ * - [binderLock] is ONLY acquired on the background [ioWorker] thread; the UI main thread NEVER
+ *   acquires [binderLock] or invokes synchronous `Car.createCar` / `abandonAppFocus` /
+ *   `Kx11DimMenuController.cancelProbeAndRestore`.
+ * - `Car.createCar` prefers the Android 11 bounded-timeout overload (`2_000 ms`) so an unavailable
+ *   `car_service` can never block [ioWorker] forever.
+ * - Passive focus monitor handles both OEM acquisition (`active = true` -> hide window + yield DIM)
+ *   and OEM release (`active = false` -> restore persistent themed cluster visibility if gear is safe).
  */
 internal object Kx11ClusterFocusController {
     private const val TAG = "DiPlay-KX11ClusterFocus"
     private const val CAR_CLASS = "android.car.Car"
     private const val APP_FOCUS_SERVICE = "app_focus"
+    private const val CAR_CREATE_TIMEOUT_MS = 2_000L
+    private const val MAX_LOG_BYTES = 256 * 1024L
     const val APP_FOCUS_TYPE_NAVIGATION = 1
     const val APP_FOCUS_REQUEST_SUCCEEDED = 1
 
-    private val lock = Any()
+    /** Pure in-memory lock for session token transitions — never holds Binder or disk I/O. */
+    private val tokenLock = Any()
+    /** Background-only lock for Car / CarAppFocusManager Binder objects (never acquired on main thread). */
+    private val binderLock = Any()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "diplay-kx11-cluster-focus").apply { isDaemon = true }
+    }
+    private val sessionSeq = AtomicLong(0L)
+    private val passiveMonitorGen = AtomicLong(0L)
+    @Volatile private var activeLabSessionToken = 0L
+
     private var carInstance: Any? = null
     private var focusManager: Any? = null
     private var ownershipCallbackProxy: Any? = null
+    private var passiveCarInstance: Any? = null
+    private var passiveFocusManager: Any? = null
+    private var passiveFocusListenerProxy: Any? = null
+
     @Volatile private var ownsNavigationFocus = false
     @Volatile private var ownershipLostListener: (() -> Unit)? = null
+    @Volatile private var focusRestoredListener: (() -> Unit)? = null
+    private val extraOwnershipLostListeners = CopyOnWriteArrayList<() -> Unit>()
     @Volatile private var activeGrantedCallback: (() -> Unit)? = null
     @Volatile private var activeLostCallback: (() -> Unit)? = null
+    @Volatile private var activeCallbackSessionToken = 0L
+
+    fun beginLabSession(): Long = synchronized(tokenLock) {
+        val token = sessionSeq.incrementAndGet()
+        activeLabSessionToken = token
+        token
+    }
+
+    /** Lock-free volatile read so UI visibility checks never contend with background Binder work. */
+    fun isLabSessionActive(token: Long): Boolean = token != 0L && activeLabSessionToken == token
+
+    /**
+     * Ends a lab dialog session without blocking the UI thread:
+     * 1. Atomically revokes the token under [tokenLock].
+     * 2. Immediately dismisses any [DiPlayClusterActivity] owned by [token].
+     * 3. Dispatches focus release, DIM probe cancel/restore, and idle safetyYield reset to [ioWorker].
+     */
+    fun endLabSession(context: Context, token: Long): String {
+        val shouldClean = synchronized(tokenLock) {
+            if (token == 0L || activeLabSessionToken != token) {
+                false
+            } else {
+                activeLabSessionToken = 0L
+                true
+            }
+        }
+        if (!shouldClean) {
+            return "[Reset] SKIP: 过期会话令牌 ($token) 已忽略，不影响当前会话"
+        }
+        return dispatchRestoreWindowFirstAsync(context.applicationContext, expectedToken = token, onComplete = null)
+    }
 
     fun setOnOwnershipLostListener(listener: (() -> Unit)?) {
         ownershipLostListener = listener
     }
 
+    fun setOnFocusRestoredListener(listener: (() -> Unit)?) {
+        focusRestoredListener = listener
+    }
+
+    fun addOnOwnershipLostListener(listener: () -> Unit): () -> Unit {
+        extraOwnershipLostListeners.add(listener)
+        return { extraOwnershipLostListeners.remove(listener) }
+    }
+
     fun hasNavigationFocus(): Boolean = ownsNavigationFocus
 
     /**
+     * Creates an `android.car.Car` client using the Android 11 bounded-timeout overload when
+     * available so an unavailable `car_service` cannot hang `ioWorker` forever.
+     */
+    private fun createCarBounded(app: Context): Any? {
+        val carCls = runCatching { Class.forName(CAR_CLASS) }.getOrNull() ?: return null
+        // Prefer Android 11 Car.createCar(Context, Handler?, long, CarServiceLifecycleListener)
+        runCatching {
+            val listenerCls = Class.forName("android.car.Car\$CarServiceLifecycleListener")
+            val method = carCls.getMethod(
+                "createCar",
+                Context::class.java,
+                Handler::class.java,
+                Long::class.javaPrimitiveType,
+                listenerCls,
+            )
+            val noopListener = Proxy.newProxyInstance(listenerCls.classLoader, arrayOf(listenerCls)) { p, m, args ->
+                when (m.name) {
+                    "hashCode" -> System.identityHashCode(p)
+                    "equals" -> p === args?.getOrNull(0)
+                    "toString" -> "Kx11CarLifecycle@${Integer.toHexString(System.identityHashCode(p))}"
+                    else -> null
+                }
+            }
+            return method.invoke(null, app, null, CAR_CREATE_TIMEOUT_MS, noopListener)
+        }
+        return runCatching {
+            carCls.getMethod("createCar", Context::class.java).invoke(null, app)
+        }.getOrNull()
+    }
+
+    /**
+     * Passive read-only OEM navigation focus monitor bound to normal cluster projection lifecycle.
+     * Listens for both OEM acquisition (`active == true` -> hide window + yield DIM) and OEM
+     * release (`active == false` -> notify host so persistent themed cluster can resume safely).
+     */
+    fun startPassiveNavigationFocusMonitor(context: Context) {
+        val app = context.applicationContext
+        val myMonitorGen = passiveMonitorGen.incrementAndGet()
+        ioWorker.execute {
+            synchronized(binderLock) {
+                if (passiveMonitorGen.get() != myMonitorGen || passiveFocusListenerProxy != null) return@execute
+                runCatching {
+                    val car = createCarBounded(app) ?: return@runCatching
+                    val mgr = car.javaClass
+                        .getMethod("getCarManager", String::class.java)
+                        .invoke(car, APP_FOCUS_SERVICE)
+                    if (mgr == null) {
+                        runCatching { car.javaClass.getMethod("disconnect").invoke(car) }
+                        return@runCatching
+                    }
+                    val listenerCls = Class.forName("android.car.CarAppFocusManager\$OnAppFocusChangedListener")
+                    val proxy = Proxy.newProxyInstance(listenerCls.classLoader, arrayOf(listenerCls)) { p, m, args ->
+                        when (m.name) {
+                            "hashCode" -> System.identityHashCode(p)
+                            "equals" -> p === args?.getOrNull(0)
+                            "toString" -> "Kx11PassiveFocusListener@${Integer.toHexString(System.identityHashCode(p))}"
+                            "onAppFocusChanged" -> {
+                                val appType = args?.getOrNull(0) as? Int
+                                val active = args?.getOrNull(1) as? Boolean
+                                if (appType == APP_FOCUS_TYPE_NAVIGATION && passiveMonitorGen.get() == myMonitorGen) {
+                                    if (active == true && !ownsNavigationFocus) {
+                                        Log.i(TAG, "Passive monitor: OEM acquired NAVIGATION focus")
+                                        dispatchFocusYieldWindowFirst(app, tokenToCheck = 0L, requiredMonitorGen = myMonitorGen)
+                                    } else if (active == false) {
+                                        Log.i(TAG, "Passive monitor: OEM released NAVIGATION focus")
+                                        dispatchFocusRestored(myMonitorGen)
+                                    }
+                                }
+                                null
+                            }
+                            else -> null
+                        }
+                    }
+                    mgr.javaClass.getMethod("addFocusListener", listenerCls, Int::class.javaPrimitiveType)
+                        .invoke(mgr, proxy, APP_FOCUS_TYPE_NAVIGATION)
+                    passiveCarInstance = car
+                    passiveFocusManager = mgr
+                    passiveFocusListenerProxy = proxy
+                }.onFailure { err ->
+                    Log.w(TAG, "startPassiveNavigationFocusMonitor unavailable: ${err.cause?.message ?: err.message}")
+                }
+            }
+        }
+    }
+
+    fun stopPassiveNavigationFocusMonitor() {
+        // Invalidate any already-queued main-thread callbacks synchronously before unregistering.
+        passiveMonitorGen.incrementAndGet()
+        ioWorker.execute {
+            synchronized(binderLock) {
+                val mgr = passiveFocusManager
+                val proxy = passiveFocusListenerProxy
+                val car = passiveCarInstance
+                passiveFocusManager = null
+                passiveFocusListenerProxy = null
+                passiveCarInstance = null
+                if (mgr != null && proxy != null) {
+                    runCatching {
+                        val listenerCls = Class.forName("android.car.CarAppFocusManager\$OnAppFocusChangedListener")
+                        mgr.javaClass.getMethod("removeFocusListener", listenerCls).invoke(mgr, proxy)
+                    }
+                }
+                if (car != null) {
+                    runCatching { car.javaClass.getMethod("disconnect").invoke(car) }
+                }
+            }
+        }
+    }
+
+    private fun dispatchFocusYieldWindowFirst(app: Context, tokenToCheck: Long, requiredMonitorGen: Long = 0L) {
+        val sequence = {
+            if (requiredMonitorGen != 0L && passiveMonitorGen.get() != requiredMonitorGen) {
+                // Stale queued callback from an already-dismissed projection session; ignore.
+            } else {
+                // 1. Execute window hide synchronously on main thread FIRST.
+                runCatching { ownershipLostListener?.invoke() }
+                extraOwnershipLostListeners.forEach { listener -> runCatching { listener() } }
+                if (tokenToCheck == 0L || isLabSessionActive(tokenToCheck)) {
+                    runCatching { activeLostCallback?.invoke() }
+                }
+                // 2. Latch DIM safety yield synchronously, then cancel/restore probe on worker.
+                Kx11DimMenuController.setSafetyYielded(app, true)
+                ioWorker.execute { Kx11DimMenuController.cancelProbeAndRestore(app) }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            sequence()
+        } else {
+            mainHandler.post(sequence)
+        }
+    }
+
+    private fun dispatchFocusRestored(requiredMonitorGen: Long) {
+        val action = {
+            if (passiveMonitorGen.get() == requiredMonitorGen) {
+                runCatching { focusRestoredListener?.invoke() }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    /**
+     * Plan 1 (async): Requests `APP_FOCUS_TYPE_NAVIGATION` off the UI thread so Binder/file I/O
+     * never stalls the main looper, strictly serialized with [sessionToken].
+     */
+    fun requestNavigationFocusAsync(
+        context: Context,
+        sessionToken: Long = 0L,
+        onGranted: () -> Unit = {},
+        onLost: () -> Unit = {},
+        onResult: (String) -> Unit,
+    ) {
+        val app = context.applicationContext
+        ioWorker.execute {
+            if (sessionToken != 0L && !isLabSessionActive(sessionToken)) {
+                runCatching { onResult("[Plan 1] SKIP: 实验室会话已关闭，取消申请导航焦点") }
+                return@execute
+            }
+            val report = requestNavigationFocus(app, sessionToken, onGranted, onLost)
+            runCatching { onResult(report) }
+        }
+    }
+
+    /**
      * Plan 1: Requests `APP_FOCUS_TYPE_NAVIGATION` from `CarAppFocusManager`.
-     * Returns a human-readable diagnostic summary and persists it to app files storage.
+     * Runs strictly under background [binderLock] and checks [isLabSessionActive] before/after
+     * `createCar` so an expired lab session never acquires focus.
      */
     fun requestNavigationFocus(
         context: Context,
+        sessionToken: Long = 0L,
         onGranted: () -> Unit = {},
         onLost: () -> Unit = {},
     ): String {
         val app = context.applicationContext
         val log = StringBuilder()
         log.appendLine("[Plan 1] CarAppFocusManager.requestAppFocus(NAVIGATION)")
-        synchronized(lock) {
+        synchronized(binderLock) {
+            if (sessionToken != 0L && !isLabSessionActive(sessionToken)) {
+                log.appendLine("SKIP: session token expired before requestAppFocus")
+                return log.toString().trim()
+            }
+            activeCallbackSessionToken = sessionToken
             activeGrantedCallback = onGranted
             activeLostCallback = onLost
             try {
-                val car = carInstance ?: Class.forName(CAR_CLASS)
-                    .getMethod("createCar", Context::class.java)
-                    .invoke(null, app)
-                    ?.also { carInstance = it }
+                val car = carInstance ?: createCarBounded(app)?.also { carInstance = it }
                 if (car == null) {
                     val msg = "android.car.Car.createCar() returned null"
                     log.appendLine("FAIL: $msg")
                     appendProbeLog(app, log.toString())
-                    return log.toString()
+                    return log.toString().trim()
+                }
+                if (sessionToken != 0L && !isLabSessionActive(sessionToken)) {
+                    log.appendLine("SKIP: session token expired during Car.createCar()")
+                    return log.toString().trim()
                 }
                 val mgr = focusManager ?: car.javaClass
                     .getMethod("getCarManager", String::class.java)
@@ -89,7 +328,7 @@ internal object Kx11ClusterFocusController {
                     val msg = "getCarManager(\"app_focus\") returned null"
                     log.appendLine("FAIL: $msg")
                     appendProbeLog(app, log.toString())
-                    return log.toString()
+                    return log.toString().trim()
                 }
                 val callbackCls = Class.forName("android.car.CarAppFocusManager\$OnAppFocusOwnershipCallback")
                 val proxy = ownershipCallbackProxy ?: createOwnershipCallbackProxy(
@@ -99,7 +338,10 @@ internal object Kx11ClusterFocusController {
                             ownsNavigationFocus = true
                             Log.i(TAG, "onAppFocusOwnershipGranted(NAVIGATION)")
                             appendProbeLog(app, "[Plan 1] callback onAppFocusOwnershipGranted(type=$appType)")
-                            runCatching { activeGrantedCallback?.invoke() }
+                            val tok = activeCallbackSessionToken
+                            if (tok == 0L || isLabSessionActive(tok)) {
+                                runCatching { activeGrantedCallback?.invoke() }
+                            }
                         }
                     },
                     onLost = { appType ->
@@ -107,8 +349,7 @@ internal object Kx11ClusterFocusController {
                             ownsNavigationFocus = false
                             Log.i(TAG, "onAppFocusOwnershipLost(NAVIGATION)")
                             appendProbeLog(app, "[Plan 1] callback onAppFocusOwnershipLost(type=$appType)")
-                            runCatching { activeLostCallback?.invoke() }
-                            runCatching { ownershipLostListener?.invoke() }
+                            dispatchFocusYieldWindowFirst(app, tokenToCheck = activeCallbackSessionToken)
                         }
                     },
                 ).also { ownershipCallbackProxy = it }
@@ -132,10 +373,16 @@ internal object Kx11ClusterFocusController {
         return report
     }
 
-    /** Releases `APP_FOCUS_TYPE_NAVIGATION` cleanly on disconnect or switch-off. */
-    fun abandonNavigationFocus(context: Context? = null) {
-        synchronized(lock) {
+    /** Background Binder cleanup for `APP_FOCUS_TYPE_NAVIGATION` (always runs on [ioWorker]). */
+    private fun abandonNavigationFocusOnWorker(context: Context? = null, sessionToken: Long = 0L): Boolean {
+        var abandoned = false
+        synchronized(binderLock) {
+            if (sessionToken != 0L && activeCallbackSessionToken != 0L && activeCallbackSessionToken != sessionToken) {
+                return false
+            }
+            val hadFocus = ownsNavigationFocus || focusManager != null
             ownsNavigationFocus = false
+            activeCallbackSessionToken = 0L
             activeGrantedCallback = null
             activeLostCallback = null
             val mgr = focusManager
@@ -145,6 +392,7 @@ internal object Kx11ClusterFocusController {
                     val callbackCls = Class.forName("android.car.CarAppFocusManager\$OnAppFocusOwnershipCallback")
                     mgr.javaClass.getMethod("abandonAppFocus", callbackCls, Int::class.javaPrimitiveType)
                         .invoke(mgr, proxy, APP_FOCUS_TYPE_NAVIGATION)
+                    abandoned = true
                 }.onFailure {
                     Log.w(TAG, "abandonAppFocus failed: ${it.message}")
                 }
@@ -155,20 +403,83 @@ internal object Kx11ClusterFocusController {
             carInstance = null
             focusManager = null
             ownershipCallbackProxy = null
+            if (!hadFocus) abandoned = false
         }
-        context?.let { appendProbeLog(it.applicationContext, "[Plan 1] abandoned NAVIGATION focus") }
+        context?.let { appendProbeLog(it.applicationContext, "[Plan 1] abandoned NAVIGATION focus (released=$abandoned)") }
+        return abandoned
     }
 
     /**
-     * Plan 3: Launches [DiPlayClusterActivity] directly onto Display 4 using
-     * `ActivityOptions.setLaunchDisplayId()`.
+     * Non-blocking one-tap / teardown safety cleanup (safe to call on UI main thread):
+     * 1. Rejects stale non-zero [sessionToken] under pure-memory [tokenLock].
+     * 2. Immediately dismisses any Display 4 [DiPlayClusterActivity] window.
+     * 3. Offloads Binder focus release, DIM probe cancel/restore, and idle safety-yield reset
+     *    to [ioWorker] so the UI thread never blocks on `dimWriteLock` or OEM Binder IPC.
      */
-    fun launchClusterActivityOnDisplay4(context: Context): String {
+    fun restoreClusterDefaults(
+        context: Context,
+        sessionToken: Long = 0L,
+        onComplete: ((String) -> Unit)? = null,
+    ): String {
+        val allowed = synchronized(tokenLock) {
+            sessionToken == 0L || activeLabSessionToken == sessionToken
+        }
+        if (!allowed) {
+            val skip = "[Reset] SKIP: 过期会话令牌 ($sessionToken) 已拒绝执行全局恢复"
+            onComplete?.let { runCatching { it(skip) } }
+            return skip
+        }
+        return dispatchRestoreWindowFirstAsync(context.applicationContext, expectedToken = sessionToken, onComplete = onComplete)
+    }
+
+    private fun dispatchRestoreWindowFirstAsync(
+        app: Context,
+        expectedToken: Long,
+        onComplete: ((String) -> Unit)?,
+    ): String {
+        // Step 1 (immediate, zero-blocking): dismiss Display 4 ClusterActivity window first.
+        val dismissedActivity = if (expectedToken == 0L) {
+            DiPlayClusterActivity.dismissActive()
+        } else {
+            DiPlayClusterActivity.dismissForSession(expectedToken)
+        }
+        // Step 2 (background worker): release focus, cancel/restore DIM probe, clear idle safetyYielded.
+        ioWorker.execute {
+            val focusReleased = abandonNavigationFocusOnWorker(app, expectedToken)
+            val dimRestore = Kx11DimMenuController.cancelProbeAndRestore(app)
+            Kx11DimMenuController.clearSafetyYieldIfIdleQueued()
+            val msg = "[Reset] dismissedActivity=$dismissedActivity focusReleased=$focusReleased " +
+                "dimProbeCancelled=${dimRestore.cancelledProbe} dimRestored=${dimRestore.restoreSucceeded}"
+            appendProbeLog(app, msg)
+            onComplete?.let { runCatching { it(msg) } }
+        }
+        return "[Reset] 已撤除测试窗口 (dismissedActivity=$dismissedActivity)，正在后台释放焦点并恢复原车 DIM…"
+    }
+
+    /**
+     * Plan 3: Launches [DiPlayClusterActivity] ONLY onto a physical display verified by
+     * [ClusterMapPresentation.findDisplay] (refuses blind logical ID 4 fallback).
+     */
+    fun launchClusterActivityOnDisplay4(context: Context, labSessionToken: Long): String {
         val app = context.applicationContext
-        val display = ClusterMapPresentation.findDisplay(app)
-        val targetDisplayId = display?.displayId ?: Kx11ClusterDisplay.FALLBACK_DISPLAY_ID
         val log = StringBuilder()
-        log.appendLine("[Plan 3] Launch DiPlayClusterActivity on displayId=$targetDisplayId (found=${display != null})")
+        if (!Kx11ClusterDisplay.supported()) {
+            log.appendLine("[Plan 3] SKIP: current model is not KX11_A2")
+            return log.toString().trim()
+        }
+        if (!isLabSessionActive(labSessionToken)) {
+            log.appendLine("[Plan 3] SKIP: lab session token inactive")
+            return log.toString().trim()
+        }
+        val display = ClusterMapPresentation.findDisplay(app)
+        if (display == null) {
+            log.appendLine("[Plan 3] FAIL: verified KX11 Display 4 (local:131 / 320dpi) not found; refusing blind displayId fallback")
+            val report = log.toString().trim()
+            appendProbeLog(app, report)
+            return report
+        }
+        val targetDisplayId = display.displayId
+        log.appendLine("[Plan 3] Launch DiPlayClusterActivity on verified displayId=$targetDisplayId name=\"${display.name}\"")
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             log.appendLine("SKIP: requires API 26+")
             return log.toString().trim()
@@ -176,6 +487,7 @@ internal object Kx11ClusterFocusController {
         try {
             val intent = Intent(app, DiPlayClusterActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(DiPlayClusterActivity.EXTRA_LAB_SESSION_TOKEN, labSessionToken)
             }
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplayId)
             app.startActivity(intent, options.toBundle())
@@ -211,9 +523,9 @@ internal object Kx11ClusterFocusController {
             val isPres = d.displayId in presIds
             val hasPresFlag = (d.flags and Display.FLAG_PRESENTATION) != 0
             val hint = when {
-                d.displayId == 1 && size.x == 800 && size.y == 480 -> " <-- AR-HUD 候选屏(800x480)"
-                d.displayId == 4 && size.x == 1920 && size.y == 720 -> " <-- 主仪表投屏通道"
-                d.displayId == 3 && size.x == 1920 && size.y == 720 -> " <-- 副仪表通道"
+                d.displayId == 1 && size.x == 800 && size.y == 480 -> " <-- AR-HUD candidate (800x480)"
+                d.displayId == 4 && size.x == 1920 && size.y == 720 -> " <-- primary cluster channel"
+                d.displayId == 3 && size.x == 1920 && size.y == 720 -> " <-- secondary cluster channel"
                 else -> ""
             }
             log.appendLine(
@@ -251,10 +563,16 @@ internal object Kx11ClusterFocusController {
     }
 
     internal fun appendProbeLog(context: Context, message: String) {
-        runCatching {
-            val file = File(context.filesDir, "kx11_cluster_probe.log")
-            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-            file.appendText("[$ts] $message\n")
+        val app = context.applicationContext
+        ioWorker.execute {
+            runCatching {
+                val file = File(app.filesDir, "kx11_cluster_probe.log")
+                if (file.exists() && file.length() > MAX_LOG_BYTES) {
+                    file.writeText("[log rotated after exceeding ${MAX_LOG_BYTES} bytes]\n")
+                }
+                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
+                file.appendText("[$ts] $message\n")
+            }
         }
     }
 }

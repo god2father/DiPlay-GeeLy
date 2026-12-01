@@ -7,6 +7,9 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Reflection-only controller for KX11_A2's built-in `ecarx.adaptapi.jar`
@@ -42,9 +45,23 @@ object Kx11DimMenuController {
     const val MODE_FULL_NAVI = 3
 
     private val lock = Any()
+    /** Single write serialization lock shared by normal switches, probes, and cancel/restore. */
+    private val dimWriteLock = Any()
     private val worker = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "diplay-kx11-dim-menu").apply { isDaemon = true }
     }
+    private val probeWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "diplay-kx11-dim-probe").apply { isDaemon = true }
+    }
+    private val probeGeneration = AtomicLong(0L)
+    private val probeRunning = AtomicBoolean(false)
+    private val activeProbeThread = AtomicReference<Thread?>(null)
+    // All probe restore metadata below is read/written exclusively under [dimWriteLock].
+    private var activeProbeGen: Long = -1L
+    private var activeProbeRestoreMode = MODE_DEFAULT
+    private var activeProbeTouchedMode = false
+    private var lastRestoredGeneration = -1L
+    private var lastRestoreSucceeded = true
     private var initAttempted = false
     private var rootInstance: Any? = null
     private var watcherRegistered = false
@@ -52,6 +69,7 @@ object Kx11DimMenuController {
     private var menuInstance: Any? = null
     private var switchNaviModeMethod: Method? = null
     private var naviActive = false
+    private var safetyYielded = false
     private val themedWindow = ThemedWindowOwner()
     private var layoutRequested = false
     private var pendingMode: Int? = null
@@ -67,7 +85,10 @@ object Kx11DimMenuController {
         if (Kx11DimSettings.isSupported() && navigationLayoutEnabled(app)) worker.execute { ensureInitialized(app) }
     }
 
-    fun onNaviActiveChanged(context: Context, active: Boolean) = updateLayout(context) { naviActive = active }
+    fun onNaviActiveChanged(context: Context, active: Boolean) {
+        if (!active) cancelActiveProbeOnly()
+        updateLayout(context) { naviActive = active }
+    }
 
     /** Tokens carry no Activity or Window references and may be released out of order. */
     internal class ThemedWindowOwner {
@@ -79,9 +100,123 @@ object Kx11DimMenuController {
 
     fun themedWindowShown(context: Context, token: Any) = updateLayout(context) { themedWindow.shown(token) }
 
-    fun themedWindowDismissed(context: Context, token: Any) = updateLayout(context) { themedWindow.dismissed(token) }
+    fun themedWindowDismissed(context: Context, token: Any) {
+        cancelActiveProbeOnly()
+        updateLayout(context) { themedWindow.dismissed(token) }
+    }
 
-    fun settingChanged(context: Context, @Suppress("UNUSED_PARAMETER") enabled: Boolean) = updateLayout(context) {}
+    /**
+     * Highest-priority safety override (Reverse gear, Unknown gear, or OEM focus loss).
+     * Latches [safetyYielded] SYNCHRONOUSLY at call entry (before returning to caller) so no
+     * already-queued navigation/reconnect/retry task can elevate to full-navi after yield begins.
+     */
+    fun setSafetyYielded(context: Context, yielded: Boolean) {
+        if (yielded) {
+            // Latch safety flag FIRST before cancelling probes or queuing default restore.
+            synchronized(lock) {
+                safetyYielded = true
+                pendingRetry?.cancel(false)
+                pendingRetry = null
+                layoutRequested = false
+                if (pendingMode == MODE_FULL_NAVI) pendingMode = MODE_DEFAULT
+            }
+            cancelActiveProbeOnly()
+            if (Kx11DimSettings.isSupported()) {
+                val app = context.applicationContext
+                worker.execute { dispatchSwitch(app, MODE_DEFAULT) }
+            }
+            return
+        }
+        updateLayout(context) { safetyYielded = false }
+    }
+
+    /**
+     * Clears a stale [safetyYielded] latch ONLY when no themed cluster window or active navigation
+     * layout holds the cluster (e.g., after session teardown or lab reset). Never elevates the
+     * cluster to full-navi on its own.
+     */
+    fun clearSafetyYieldIfIdle() {
+        synchronized(lock) {
+            if (!themedWindow.active && !naviActive) {
+                safetyYielded = false
+            }
+        }
+    }
+
+    /**
+     * Clears a stale [safetyYielded] latch now if already idle, and also queues a follow-up check
+     * onto [worker] so it runs strictly AFTER any pending `themedWindowDismissed` /
+     * `onNaviActiveChanged(false)` updates (eliminating cross-executor races during teardown).
+     */
+    fun clearSafetyYieldIfIdleQueued() {
+        clearSafetyYieldIfIdle()
+        worker.execute { clearSafetyYieldIfIdle() }
+    }
+
+    fun settingChanged(context: Context, enabled: Boolean) {
+        if (!enabled) cancelActiveProbeOnly()
+        updateLayout(context) {}
+    }
+
+    private fun cancelActiveProbeOnly(): Boolean {
+        val wasRunning = probeRunning.get()
+        probeGeneration.incrementAndGet()
+        activeProbeThread.get()?.interrupt()
+        return wasRunning
+    }
+
+    data class ProbeCancelResult(
+        val cancelledProbe: Boolean,
+        val restoreSucceeded: Boolean,
+    )
+
+    /**
+     * Immediately cancels any running diagnostic probe (interrupting sleeps) and restores the OEM
+     * default cluster layout under the unified [dimWriteLock]. Uses the exact restore mode
+     * published for the active probe generation and records the restore outcome so `finally`
+     * deduplicates and never overwrites with a second conflicting mode.
+     */
+    fun cancelProbeAndRestore(context: Context): ProbeCancelResult {
+        // Interrupt sleeping probe thread immediately, then serialize generation advance,
+        // deduplication check, and OEM restore strictly inside [dimWriteLock].
+        activeProbeThread.get()?.interrupt()
+        return synchronized(dimWriteLock) {
+            val cancelled = probeRunning.get()
+            probeGeneration.incrementAndGet()
+            activeProbeThread.get()?.interrupt()
+            val genToRecord = activeProbeGen
+            val restoreMode = activeProbeRestoreMode
+            val touched = activeProbeTouchedMode
+            if (genToRecord >= 0L && lastRestoredGeneration == genToRecord) {
+                return@synchronized ProbeCancelResult(cancelledProbe = cancelled, restoreSucceeded = lastRestoreSucceeded)
+            }
+            synchronized(lock) {
+                pendingRetry?.cancel(false)
+                pendingRetry = null
+                layoutRequested = false
+                pendingMode = restoreMode
+            }
+            val (menu, method) = synchronized(lock) { menuInstance to switchNaviModeMethod }
+            val ok = if (menu != null && method != null) {
+                runCatching {
+                    val res = method.invoke(menu, restoreMode)
+                    res != false
+                }.getOrDefault(false)
+            } else {
+                !touched
+            }
+            if (ok) {
+                synchronized(lock) {
+                    if (pendingMode == restoreMode) pendingMode = null
+                }
+            }
+            if (genToRecord >= 0L) {
+                lastRestoredGeneration = genToRecord
+                lastRestoreSucceeded = ok
+            }
+            ProbeCancelResult(cancelledProbe = cancelled, restoreSucceeded = ok)
+        }
+    }
 
     private fun updateLayout(context: Context, change: () -> Unit) {
         if (!Kx11DimSettings.isSupported()) return
@@ -89,8 +224,8 @@ object Kx11DimMenuController {
         worker.execute {
             val full = synchronized(lock) {
                 change()
-                val wanted = themedWindow.active || naviActive && navigationLayoutEnabled(app)
-                if (wanted == layoutRequested) return@execute
+                val wanted = !safetyYielded && (themedWindow.active || (naviActive && navigationLayoutEnabled(app)))
+                if (wanted == layoutRequested && !(safetyYielded && pendingMode == MODE_FULL_NAVI)) return@execute
                 pendingRetry?.cancel(false)
                 pendingRetry = null
                 layoutRequested = wanted
@@ -102,11 +237,15 @@ object Kx11DimMenuController {
 
     private fun dispatchSwitch(app: Context, mode: Int) {
         ensureInitialized(app)
-        synchronized(lock) { pendingMode = mode }
-        val ok = resolveMenuIfReadyAndInvoke(mode)
+        val effectiveMode = synchronized(lock) {
+            val target = if (mode == MODE_FULL_NAVI && (safetyYielded || !layoutRequested)) MODE_DEFAULT else mode
+            pendingMode = target
+            target
+        }
+        val ok = resolveMenuIfReadyAndInvoke(effectiveMode)
         if (ok) {
             synchronized(lock) {
-                if (pendingMode == mode) pendingMode = null
+                if (pendingMode == effectiveMode) pendingMode = null
             }
             return
         }
@@ -115,16 +254,17 @@ object Kx11DimMenuController {
         val future = worker.schedule({
             val stillWanted = synchronized(lock) {
                 pendingRetry = null
-                pendingMode == mode && layoutRequested == (mode == MODE_FULL_NAVI)
+                pendingMode == effectiveMode &&
+                    (effectiveMode != MODE_FULL_NAVI || (!safetyYielded && layoutRequested))
             }
             if (!stillWanted) return@schedule
-            val retryOk = resolveMenuIfReadyAndInvoke(mode)
+            val retryOk = resolveMenuIfReadyAndInvoke(effectiveMode)
             synchronized(lock) {
-                if (retryOk && pendingMode == mode) {
+                if (retryOk && pendingMode == effectiveMode) {
                     pendingMode = null
                 } else if (!retryOk && !connected) {
                     // Keep pendingMode armed for onConnected() callback if binder connects later.
-                    Log.i(TAG, "Deferred switchNaviMode($mode) awaiting IConnectWatcher.onConnected")
+                    Log.i(TAG, "Deferred switchNaviMode($effectiveMode) awaiting IConnectWatcher.onConnected")
                 }
             }
         }, FIRST_BIND_RETRY_DELAY_MS, TimeUnit.MILLISECONDS)
@@ -219,7 +359,7 @@ object Kx11DimMenuController {
                 connected = true
                 root = rootInstance
                 modeToReplay = when (val pending = pendingMode) {
-                    MODE_FULL_NAVI -> if (layoutRequested) pending else null
+                    MODE_FULL_NAVI -> if (!safetyYielded && layoutRequested) pending else MODE_DEFAULT
                     else -> pending
                 }
             }
@@ -302,10 +442,14 @@ object Kx11DimMenuController {
         return method
     }
 
-    private fun invokeSwitch(mode: Int): Boolean {
+    private fun invokeSwitch(mode: Int): Boolean = synchronized(dimWriteLock) {
+        val blocked = synchronized(lock) {
+            mode == MODE_FULL_NAVI && (safetyYielded || !layoutRequested)
+        }
+        if (blocked) return@synchronized false
         val (instance, method) = synchronized(lock) { menuInstance to switchNaviModeMethod }
-        if (instance == null || method == null) return false
-        return runCatching {
+        if (instance == null || method == null) return@synchronized false
+        runCatching {
             val result = method.invoke(instance, mode)
             Log.i(TAG, "switchNaviMode($mode) -> $result")
             result != false
@@ -389,61 +533,233 @@ object Kx11DimMenuController {
     }
 
     /**
-     * Plan 2 diagnostic probe: initializes AdaptAPI, waits briefly for `IConnectWatcher.onConnected()`,
-     * enumerates all mode constants, and invokes `switchNaviMode(mode)` across discovered candidate
-     * modes (falling back to 1, 2, 3), returning a full report that bypasses `persist.log.tag=ERROR`.
+     * Resolves a safe default/off mode value to restore the OEM cluster after diagnostic probing.
      */
-    fun probeAllModes(context: Context, onReport: (String) -> Unit) {
-        val app = context.applicationContext
-        worker.execute {
-            val report = StringBuilder()
-            report.appendLine("[Plan 2] AdaptAPI DimMenuInteraction Full State Machine Probe")
-            ensureInitialized(app)
-            val deadline = System.currentTimeMillis() + 1_200L
-            while (!synchronized(lock) { connected } && System.currentTimeMillis() < deadline) {
-                runCatching { Thread.sleep(100L) }
+    internal fun resolveRestoreMode(constants: Map<String, Int>): Int {
+        val preferredTokens = listOf("OFF", "CLOSE", "EXIT", "NORMAL", "DEFAULT", "NONE")
+        for (token in preferredTokens) {
+            val matched = constants.entries.firstOrNull { (k, v) ->
+                k.contains(token, ignoreCase = true) && v in 0..10
             }
-            val (root, isConnected, hasWatcher) = synchronized(lock) {
-                Triple(rootInstance, connected, watcherRegistered)
+            if (matched != null) return matched.value
+        }
+        return MODE_DEFAULT
+    }
+
+    internal data class ProbeStepOutcome(
+        val succeeded: Boolean,
+        val detail: String,
+    )
+
+    internal data class ProbeRunSummary(
+        val lines: List<String>,
+        val cancelled: Boolean,
+        val restoreSucceeded: Boolean,
+    )
+
+    /**
+     * Invokes `switchNaviMode` sequentially across [candidateModes] with interruptible pauses so
+     * visual changes on the cluster can be observed. Checks [isCancelled] before/after every step
+     * and unconditionally restores [restoreMode] in `finally`, explicitly reporting restore failure.
+     */
+    internal fun probeModesSequentially(
+        candidateModes: Collection<Int>,
+        restoreMode: Int,
+        stepDelayMs: Long,
+        invokeMode: (Int) -> ProbeStepOutcome,
+        isCancelled: () -> Boolean = { false },
+        sleepFn: (Long) -> Boolean = { ms ->
+            if (ms <= 0L) true else try {
+                Thread.sleep(ms)
+                true
+            } catch (_: InterruptedException) {
+                false
             }
-            report.appendLine("root=${root?.javaClass?.name ?: "null"} watcherRegistered=$hasWatcher connected=$isConnected")
-            if (root != null) resolveMenuFromRoot(root)
-            val (menu, method) = synchronized(lock) { menuInstance to switchNaviModeMethod }
-            report.appendLine("menu=${menu?.javaClass?.name ?: "null"} switchNaviMode=${method?.toString() ?: "null"}")
-
-            val constants = enumerateModeConstants()
-            if (constants.isEmpty()) {
-                report.appendLine("constants: (none found in ClassLoader)")
-            } else {
-                report.appendLine("constants (${constants.size}):")
-                constants.entries.take(30).forEach { (k, v) -> report.appendLine("  $k = $v") }
-            }
-
-            val candidateModes = linkedSetOf<Int>()
-            constants.filterKeys { it.contains("NAVI", ignoreCase = true) || it.contains("MODE", ignoreCase = true) }
-                .values.forEach { if (it in 0..10) candidateModes.add(it) }
-            listOf(1, 2, 3).forEach { candidateModes.add(it) }
-
-            if (menu != null && method != null) {
-                for (mode in candidateModes) {
-                    val outcome = runCatching {
-                        val res = method.invoke(menu, mode)
-                        "returned=$res"
-                    }.getOrElse { err ->
-                        val rootErr = err.cause ?: err
-                        "ERR=${rootErr.javaClass.simpleName}:${rootErr.message}"
-                    }
-                    report.appendLine("  switchNaviMode($mode) -> $outcome")
+        },
+        onStep: (String) -> Unit = {},
+    ): ProbeRunSummary {
+        val lines = mutableListOf<String>()
+        var cancelled = false
+        var restoreSucceeded = false
+        try {
+            for (mode in candidateModes) {
+                if (isCancelled()) {
+                    cancelled = true
+                    lines.add("  CANCELLED before switchNaviMode($mode)")
+                    break
                 }
-            } else {
-                report.appendLine("SKIP switchNaviMode: menu handle unavailable")
+                val outcome = invokeMode(mode)
+                val line = "  switchNaviMode($mode) -> ${outcome.detail}"
+                lines.add(line)
+                runCatching { onStep("[Plan 2]$line") }
+                if (isCancelled()) {
+                    cancelled = true
+                    lines.add("  CANCELLED after switchNaviMode($mode)")
+                    break
+                }
+                if (stepDelayMs > 0L) {
+                    if (!sleepFn(stepDelayMs) || isCancelled()) {
+                        cancelled = true
+                        lines.add("  CANCELLED during dwell after switchNaviMode($mode)")
+                        break
+                    }
+                }
             }
+        } finally {
+            val restoreOutcome = invokeMode(restoreMode)
+            restoreSucceeded = restoreOutcome.succeeded
+            val statusTag = if (restoreSucceeded) "OK" else "RESTORE_FAILED"
+            val restoreLine = "  restore switchNaviMode($restoreMode) [$statusTag] -> ${restoreOutcome.detail}"
+            lines.add(restoreLine)
+            runCatching { onStep("[Plan 2]$restoreLine") }
+        }
+        return ProbeRunSummary(lines = lines, cancelled = cancelled, restoreSucceeded = restoreSucceeded)
+    }
 
-            val text = report.toString().trim()
-            runCatching {
-                java.io.File(app.filesDir, "kx11_cluster_probe.log").appendText("$text\n")
+    /**
+     * Plan 2 diagnostic probe: runs on dedicated [probeWorker] (never blocking `worker` /
+     * `onConnected` callbacks), enforces mutual exclusion, supports instant cancellation via
+     * [cancelProbeAndRestore], and always restores the OEM default mode in `finally`.
+     */
+    fun probeAllModes(
+        context: Context,
+        stepDelayMs: Long = 1_500L,
+        onStep: (String) -> Unit = {},
+        onReport: (String) -> Unit,
+    ) {
+        val app = context.applicationContext
+        if (!probeRunning.compareAndSet(false, true)) {
+            runCatching { onReport("[Plan 2] SKIP: 已有模式探测正在运行，请等待完成或点击一键恢复取消。") }
+            return
+        }
+        // Clear any stale safetyYielded left over from a prior Plan 1 focus-loss test when no
+        // active CarPlay cluster projection window is currently mounted.
+        clearSafetyYieldIfIdle()
+        val myGen = probeGeneration.incrementAndGet()
+        probeWorker.execute {
+            activeProbeThread.set(Thread.currentThread())
+            try {
+                val report = StringBuilder()
+                report.appendLine("[Plan 2] AdaptAPI DimMenuInteraction Full State Machine Probe")
+                worker.execute { ensureInitialized(app) }
+                val deadline = System.currentTimeMillis() + 1_200L
+                while (!synchronized(lock) { connected } &&
+                    probeGeneration.get() == myGen &&
+                    System.currentTimeMillis() < deadline
+                ) {
+                    try {
+                        Thread.sleep(100L)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                val (root, isConnected, hasWatcher) = synchronized(lock) {
+                    Triple(rootInstance, connected, watcherRegistered)
+                }
+                report.appendLine("root=${root?.javaClass?.name ?: "null"} watcherRegistered=$hasWatcher connected=$isConnected")
+                if (root != null) resolveMenuFromRoot(root)
+                val (menu, method) = synchronized(lock) { menuInstance to switchNaviModeMethod }
+                report.appendLine("menu=${menu?.javaClass?.name ?: "null"} switchNaviMode=${method?.toString() ?: "null"}")
+
+                val constants = enumerateModeConstants()
+                if (constants.isEmpty()) {
+                    report.appendLine("constants: (none found in ClassLoader)")
+                } else {
+                    report.appendLine("constants (${constants.size}):")
+                    constants.entries.take(30).forEach { (k, v) -> report.appendLine("  $k = $v") }
+                }
+
+                val restoreMode = resolveRestoreMode(constants)
+                val cancelledBeforePublish = synchronized(dimWriteLock) {
+                    if (probeGeneration.get() != myGen || synchronized(lock) { safetyYielded }) {
+                        true
+                    } else {
+                        activeProbeGen = myGen
+                        activeProbeRestoreMode = restoreMode
+                        activeProbeTouchedMode = false
+                        false
+                    }
+                }
+                val candidateModes = linkedSetOf<Int>()
+                constants.filterKeys { it.contains("NAVI", ignoreCase = true) || it.contains("MODE", ignoreCase = true) }
+                    .values.forEach { if (it in 0..10) candidateModes.add(it) }
+                listOf(1, 2, 3).forEach { candidateModes.add(it) }
+                candidateModes.remove(restoreMode)
+
+                if (cancelledBeforePublish) {
+                    report.appendLine("CANCELLED before probe started")
+                } else if (menu != null && method != null) {
+                    val summary = probeModesSequentially(
+                        candidateModes = candidateModes,
+                        restoreMode = restoreMode,
+                        stepDelayMs = stepDelayMs,
+                        isCancelled = {
+                            probeGeneration.get() != myGen ||
+                                Thread.currentThread().isInterrupted ||
+                                synchronized(lock) { safetyYielded }
+                        },
+                        invokeMode = { mode ->
+                            synchronized(dimWriteLock) {
+                                if (mode == restoreMode) {
+                                    // Deduplicate if cancelProbeAndRestore already restored this generation.
+                                    if (lastRestoredGeneration == myGen) {
+                                        return@synchronized ProbeStepOutcome(
+                                            lastRestoreSucceeded,
+                                            "already_restored_by_cancel(ok=$lastRestoreSucceeded)",
+                                        )
+                                    }
+                                    val outcome = runCatching {
+                                        val res = method.invoke(menu, restoreMode)
+                                        val ok = res != false
+                                        ProbeStepOutcome(ok, "returned=$res")
+                                    }.getOrElse { err ->
+                                        val rootErr = err.cause ?: err
+                                        ProbeStepOutcome(false, "ERR=${rootErr.javaClass.simpleName}:${rootErr.message}")
+                                    }
+                                    lastRestoredGeneration = myGen
+                                    lastRestoreSucceeded = outcome.succeeded
+                                    return@synchronized outcome
+                                }
+                                // Enforce cancellation atomically at the write boundary for candidate steps.
+                                val cancelledAtBoundary =
+                                    probeGeneration.get() != myGen ||
+                                        Thread.currentThread().isInterrupted ||
+                                        synchronized(lock) { safetyYielded }
+                                if (cancelledAtBoundary) {
+                                    ProbeStepOutcome(false, "SKIPPED_CANCELLED_AT_WRITE_BOUNDARY")
+                                } else {
+                                    activeProbeTouchedMode = true
+                                    runCatching {
+                                        val res = method.invoke(menu, mode)
+                                        val ok = res != false
+                                        ProbeStepOutcome(ok, "returned=$res")
+                                    }.getOrElse { err ->
+                                        val rootErr = err.cause ?: err
+                                        ProbeStepOutcome(false, "ERR=${rootErr.javaClass.simpleName}:${rootErr.message}")
+                                    }
+                                }
+                            }
+                        },
+                        onStep = onStep,
+                    )
+                    summary.lines.forEach { report.appendLine(it) }
+                    if (!summary.restoreSucceeded) {
+                        report.appendLine("WARNING: 自动归位返回失败，请使用左侧拨杆或重启仪表视图核验。")
+                    }
+                } else {
+                    report.appendLine("SKIP switchNaviMode: menu handle unavailable")
+                }
+
+                val text = report.toString().trim()
+                runCatching {
+                    java.io.File(app.filesDir, "kx11_cluster_probe.log").appendText("$text\n")
+                }
+                runCatching { onReport(text) }
+            } finally {
+                Thread.interrupted() // clear interrupt flag on reusable worker thread
+                activeProbeThread.set(null)
+                probeRunning.set(false)
             }
-            runCatching { onReport(text) }
         }
     }
 
@@ -459,8 +775,16 @@ object Kx11DimMenuController {
             menuInstance = null
             switchNaviModeMethod = null
             naviActive = false
+            safetyYielded = false
             layoutRequested = false
             pendingMode = null
+        }
+        synchronized(dimWriteLock) {
+            activeProbeGen = -1L
+            activeProbeRestoreMode = MODE_DEFAULT
+            activeProbeTouchedMode = false
+            lastRestoredGeneration = -1L
+            lastRestoreSucceeded = true
         }
     }
 }

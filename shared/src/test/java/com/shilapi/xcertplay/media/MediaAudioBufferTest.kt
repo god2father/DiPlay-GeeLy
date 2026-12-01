@@ -13,6 +13,20 @@ class MediaAudioBufferTest {
     }
 
     @Test
+    fun `most stable 1000 ms preset grants 500 ms headroom`() {
+        // 48 kHz stereo 16-bit = 192 000 bytes/s -> 1000 ms start = 192 000, 1500 ms total = 288 000.
+        val plan = MediaAudioBuffer.plan(
+            isMedia = true,
+            sampleRate = 48_000,
+            channels = 2,
+            minBufferBytes = 7_680,
+            mediaMillis = MediaAudioBuffer.MOST_STABLE_MILLIS,
+        )
+        assertEquals(192_000, plan.startBytes)
+        assertEquals(288_000, plan.trackBufferBytes)
+    }
+
+    @Test
     fun `all streams mapped to media receive the music buffer`() {
         val selection = AudioChannelMapper.map(
             "compatibility", 100, AudioChannelMappingMode.AUTOMOTIVE_BUS,
