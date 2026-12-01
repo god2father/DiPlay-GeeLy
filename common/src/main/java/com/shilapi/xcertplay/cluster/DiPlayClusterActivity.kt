@@ -139,12 +139,14 @@ class DiPlayClusterActivity : Activity() {
         applyIntentAuthorization(intent)
     }
 
-    private fun currentDisplayId(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        display?.displayId ?: -1
-    } else {
+    private fun resolveActivityDisplay(): android.view.Display? = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else null
+    }.getOrNull() ?: runCatching {
         @Suppress("DEPRECATION")
-        windowManager?.defaultDisplay?.displayId ?: -1
-    }
+        windowManager?.defaultDisplay
+    }.getOrNull()
+
+    private fun currentDisplayId(): Int = resolveActivityDisplay()?.displayId ?: -1
 
     private fun windowContainerBounds(): Rect? {
         val root = rootLayout
@@ -152,12 +154,7 @@ class DiPlayClusterActivity : Activity() {
             return Rect(0, 0, root.width, root.height)
         }
         val size = Point()
-        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            display
-        } else {
-            @Suppress("DEPRECATION")
-            windowManager?.defaultDisplay
-        }
+        val disp = resolveActivityDisplay()
         if (disp != null) {
             @Suppress("DEPRECATION")
             disp.getRealSize(size)
