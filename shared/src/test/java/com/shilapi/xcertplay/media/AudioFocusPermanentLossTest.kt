@@ -148,7 +148,7 @@ class AudioFocusPermanentLossTest {
     }
 
     @Test
-    fun foregroundMediaFocusHoldRetainsOnlyAnExistingRequestWhilePaused() {
+    fun mediaFocusHoldRetainsOnlyAnExistingRequestWhilePaused() {
         val ownershipHistory = mutableListOf<Boolean>()
         val coordinator = AudioFocusCoordinator(
             context = app,
@@ -163,20 +163,20 @@ class AudioFocusPermanentLossTest {
         assertTrue(ownershipHistory.last())
         val audioManager = shadowOf(manager)
         val playingRequest = audioManager.lastAudioFocusRequest
+        val lastAbandonedRequest = audioManager.lastAbandonedAudioFocusRequest
 
-        // Phone app interrupts music while CarPlay is in the foreground -> retain focus so OEM media
-        // center does not hijack wheel play/pause, while keeping local volume muted during pause.
         coordinator.onMediaPlaying(false)
         assertTrue(ownershipHistory.last())
         assertEquals(0f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
         assertSame(playingRequest, audioManager.lastAudioFocusRequest)
+        assertSame(lastAbandonedRequest, audioManager.lastAbandonedAudioFocusRequest)
 
-        // Leaving CarPlay foreground while paused immediately releases focus back to OEM head unit.
+        // Explicitly disabling hold releases the paused request.
         coordinator.setForegroundMediaFocusHold(false)
         assertFalse(ownershipHistory.last())
         assertSame(playingRequest.audioFocusRequest, audioManager.lastAbandonedAudioFocusRequest)
 
-        // Returning to CarPlay to view navigation must leave OEM music playing.
+        // Enabling hold again while still paused leaves native music playing.
         coordinator.setForegroundMediaFocusHold(true)
         assertFalse(ownershipHistory.last())
         assertSame(playingRequest, audioManager.lastAudioFocusRequest)
@@ -211,6 +211,39 @@ class AudioFocusPermanentLossTest {
         assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
 
         coordinator.close()
+    }
+
+    @Test
+    fun permanentLossYieldsHeldFocusWhilePausedUntilUserResumes() {
+        val ownershipHistory = mutableListOf<Boolean>()
+        AudioFocusCoordinator(
+            context = app,
+            enabled = true,
+            unifiedMediaOutput = true,
+            onOwnershipChanged = { ownershipHistory += it },
+        ).use { coordinator ->
+            val track = musicTrack()
+            val audioManager = shadowOf(manager)
+            coordinator.setForegroundMediaFocusHold(true)
+            coordinator.acquire(track, AudioChannel.MEDIA, musicAttributes())
+            coordinator.onMediaPlaying(true)
+            coordinator.onMediaPlaying(false)
+            assertTrue(ownershipHistory.last())
+            val heldRequest = audioManager.lastAudioFocusRequest
+
+            coordinator.onExternalFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+            assertFalse(ownershipHistory.last())
+            assertEquals(0f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+
+            coordinator.onMediaPlaying(false)
+            assertFalse(ownershipHistory.last())
+            assertSame(heldRequest, audioManager.lastAudioFocusRequest)
+
+            coordinator.onUserMediaResumeIntent()
+            assertTrue(ownershipHistory.last())
+            assertNotSame(heldRequest, audioManager.lastAudioFocusRequest)
+            assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+        }
     }
 
     @Test

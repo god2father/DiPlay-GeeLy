@@ -587,6 +587,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             recreate()
             return
         }
+        CarPlayMediaKeys.onHostResumedChanged(this, true)
         handler.removeCallbacks(tick); handler.post(tick)
         // Back with the hotspot access now allowed: the start-up attempt that lacked it runs again.
         if (hotspotStartupResult == CarHotspotTethering.Result.PERMISSION_REQUIRED && CarHotspotTethering.permitted(this)) {
@@ -623,6 +624,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         }
     }
     override fun onPause() {
+        CarPlayMediaKeys.onHostResumedChanged(this, false)
         appearanceUpdatesResumed = false
         appearanceObserverRemoval?.invoke()
         appearanceObserverRemoval = null
@@ -634,6 +636,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     }
 
     override fun onDestroy() {
+        CarPlayMediaKeys.onHostResumedChanged(this, false)
         com.shilapi.xcertplay.hud.Kx11DimNaviBridge.clearTrafficLightProbeListener(kx11TrafficLightListener)
         settingsSearchPopup?.dismiss()
         appearanceObserverRemoval?.invoke()

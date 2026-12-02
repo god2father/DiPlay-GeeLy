@@ -5,12 +5,16 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.view.Display
+import android.view.Gravity
 import android.view.TextureView
+import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import com.shilapi.xcertplay.cluster.DiPlayClusterActivity
@@ -417,36 +421,69 @@ class Kx11ThemedClusterTest {
     }
 
     @Test
-    fun classicThemedPresentationStaysInsideSafeAreaWithCenterCropMapStage() {
+    fun classicThemedPresentationCoversDisplay4WithCenterCropMapStage() {
         Kx11ClusterThemeSettings.setSelectedTheme(app, Kx11ClusterTheme.PORSCHE_911)
-        val id = ShadowDisplayManager.addDisplay("w1920dp-h720dp-mdpi", 5)
-        val display = app.getSystemService(DisplayManager::class.java).getDisplay(id)
+        val ids = List(4) { ShadowDisplayManager.addDisplay("w960dp-h360dp-xhdpi", 1) }
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(ids.last())
         shadowOf(display).setFlags(Display.FLAG_PRESENTATION)
         val presentation = ClusterMapPresentation(app, display, kx11Themed = true, kx11DualWing = false) {}
         val buffer = SurfaceTexture(0)
         try {
             presentation.create()
             val window = requireNotNull(presentation.window)
-            val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
             val bounds = window.attributes
-            assertTrue(bounds.y >= safe.top)
-            assertTrue(bounds.y + bounds.height <= safe.bottom)
+            val displaySize = ClusterMapPresentation.sizeOf(display)
+            assertEquals(4, display.displayId)
+            assertEquals(1920, displaySize.x)
+            assertEquals(720, displaySize.y)
+            assertEquals(0, bounds.x)
+            assertEquals(0, bounds.y)
+            assertEquals(WindowManager.LayoutParams.MATCH_PARENT, bounds.width)
+            assertEquals(WindowManager.LayoutParams.MATCH_PARENT, bounds.height)
+            assertEquals(Gravity.TOP or Gravity.LEFT, bounds.gravity)
+            val requiredFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+            assertEquals(requiredFlags, bounds.flags and requiredFlags)
+            assertEquals(0, bounds.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND)
 
             val content = requireNotNull(window.findViewById<FrameLayout>(android.R.id.content))
             val root = content.getChildAt(0) as FrameLayout
             val texture = root.getChildAt(0) as TextureView
             val overlay = root.getChildAt(1) as Kx11ThemedClusterView
-            assertTrue(texture.layoutParams.width > 0)
-            assertTrue(texture.layoutParams.height > 0)
+            root.measure(
+                View.MeasureSpec.makeMeasureSpec(displaySize.x, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(displaySize.y, View.MeasureSpec.EXACTLY),
+            )
+            root.layout(0, 0, displaySize.x, displaySize.y)
+            assertEquals(displaySize.x, overlay.width)
+            assertEquals(displaySize.y, overlay.height)
+            assertEquals(Kx11ThemedClusterView.STAGE_LEFT.toInt(), texture.left)
+            assertEquals(Kx11ThemedClusterView.STAGE_TOP.toInt(), texture.top)
+            assertEquals(Kx11ThemedClusterView.STAGE_RIGHT.toInt(), texture.right)
+            assertEquals(Kx11ThemedClusterView.STAGE_BOTTOM.toInt(), texture.bottom)
 
+            val listener = requireNotNull(texture.surfaceTextureListener)
+            listener.onSurfaceTextureAvailable(buffer, texture.width, texture.height)
+            val center = floatArrayOf(texture.width / 2f, texture.height / 2f)
+            val crop = texture.getTransform(Matrix())
+            val mappedCenter = center.copyOf()
+            crop.mapPoints(mappedCenter)
+            assertEquals(center[0], mappedCenter[0], 0.01f)
+            assertEquals(center[1], mappedCenter[1], 0.01f)
+            val croppedBounds = RectF(0f, 0f, texture.width.toFloat(), texture.height.toFloat())
+            crop.mapRect(croppedBounds)
+            assertEquals(1920f / 720f, croppedBounds.width() / croppedBounds.height(), 0.001f)
+            assertEquals(texture.height.toFloat(), croppedBounds.height(), 0.01f)
+            listener.onSurfaceTextureSizeChanged(buffer, 1920, 720)
+            assertTrue(texture.getTransform(Matrix()).isIdentity)
             presentation.setKx11NavigationActive(true)
             presentation.setStreamActive(true)
-            requireNotNull(texture.surfaceTextureListener).onSurfaceTextureUpdated(buffer)
-            assertEquals(overlay.javaClass, Kx11ThemedClusterView::class.java)
+            listener.onSurfaceTextureUpdated(buffer)
+            listener.onSurfaceTextureDestroyed(buffer)
         } finally {
             buffer.release()
             presentation.dismiss()
-            ShadowDisplayManager.removeDisplay(id)
+            ids.forEach(ShadowDisplayManager::removeDisplay)
         }
     }
 
@@ -463,19 +500,19 @@ class Kx11ThemedClusterTest {
         for (style in classicThemes) {
             Kx11ClusterThemeSettings.setSelectedTheme(app, style)
             val view = Kx11ThemedClusterView(app)
-            view.layout(0, 0, 960, 360)
-            val bitmap = Bitmap.createBitmap(960, 360, Bitmap.Config.ARGB_8888)
+            view.layout(0, 0, 1920, 720)
+            val bitmap = Bitmap.createBitmap(1920, 720, Bitmap.Config.ARGB_8888)
             try {
                 val canvas = Canvas(bitmap)
                 canvas.density = 320
                 view.draw(canvas)
                 colors.add(bitmap.getPixel(4, 4))
-                assertEquals(255, Color.alpha(bitmap.getPixel(480, 180)))
+                assertEquals(255, Color.alpha(bitmap.getPixel(960, 360)))
                 view.setMapActive(true)
                 bitmap.eraseColor(Color.TRANSPARENT)
                 view.draw(canvas)
-                assertEquals(style.name, 0, Color.alpha(bitmap.getPixel(480, 180)))
-                assertEquals(255, Color.alpha(bitmap.getPixel(950, 180)))
+                assertEquals(style.name, 0, Color.alpha(bitmap.getPixel(960, 360)))
+                assertEquals(255, Color.alpha(bitmap.getPixel(1900, 360)))
             } finally {
                 bitmap.recycle()
             }

@@ -1,12 +1,15 @@
 package com.shilapi.xcertplay.cluster
 
 import android.app.ActivityOptions
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import android.view.Display
@@ -14,12 +17,14 @@ import com.shilapi.xcertplay.ClusterMapPresentation
 import com.shilapi.xcertplay.Kx11ClusterDisplay
 import com.shilapi.xcertplay.hud.Kx11DimMenuController
 import java.io.File
+import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -41,7 +46,13 @@ internal object Kx11ClusterFocusController {
     private const val CAR_CLASS = "android.car.Car"
     private const val APP_FOCUS_SERVICE = "app_focus"
     private const val CAR_CREATE_TIMEOUT_MS = 2_000L
+    private const val SWITCH_SERVICE_PROBE_TIMEOUT_MS = 250L
+    private const val DIM_MENU_SERVICE_ACTION = "android.intent.action.GEELY_DIM_MENU_SERVICE"
     private const val MAX_LOG_BYTES = 256 * 1024L
+    private const val MAX_SDK_CONSTANTS = 80
+    private val dimConstantKeywords = listOf(
+        "DIM", "NAVI", "MAP", "CLUSTER", "DISPLAY", "SCREEN", "PROJ", "MODE", "FLY", "HUD", "SWITCH",
+    )
     const val APP_FOCUS_TYPE_NAVIGATION = 1
     const val APP_FOCUS_REQUEST_SUCCEEDED = 1
 
@@ -508,7 +519,88 @@ internal object Kx11ClusterFocusController {
     fun probeAllDisplays(context: Context): String {
         val app = context.applicationContext
         val dm = app.getSystemService(DisplayManager::class.java)
-            ?: return "[Displays] DisplayManager unavailable"
+        val report = if (dm != null) describeDisplays(dm) else "[Displays] DisplayManager unavailable"
+        appendProbeLog(app, report)
+        val services = probeClusterSwitchServices(app)
+        val adaptApi = probeAdaptApiDimInterfaces(app)
+        appendProbeLog(app, adaptApi)
+        return "$report\n\n$services\n\n$adaptApi"
+    }
+
+    fun probeAdaptApiDimInterfaces(context: Context, classLoader: ClassLoader = context.classLoader): String {
+        val dimPackage = "com.ecarx.xui.adaptapi.diminteraction"
+        val carPackage = "com.ecarx.xui.adaptapi.car"
+        val dimTypes = listOf(
+            "DimInteraction", "IDimInteraction", "INaviInteraction", "IDimMenuInteraction",
+            "DimMenuInteraction", "IMediaInteraction", "IVrInteraction",
+        )
+        val dimConstantTypes = setOf("IDimMenuInteraction", "INaviInteraction")
+        val carConstantTypes = listOf("vehicle.IVehicle", "vehicle.IDim", "base.ICarFunction")
+        return buildString {
+            appendLine("[AdaptAPI DIM interfaces]")
+            for (name in dimTypes) {
+                appendLine(describeSdkClass("$dimPackage.$name", classLoader, true, name in dimConstantTypes))
+            }
+            for (name in carConstantTypes) {
+                appendLine(describeSdkClass("$carPackage.$name", classLoader, false, true))
+            }
+        }.trimEnd()
+    }
+
+    internal fun describeSdkClass(
+        className: String,
+        loader: ClassLoader,
+        includeAllMethods: Boolean,
+        filterConstants: Boolean,
+    ): String = try {
+        val type = Class.forName(className, false, loader)
+        buildString {
+            appendLine("  $className")
+            if (includeAllMethods) {
+                val signatures = type.methods.filter { it.declaringClass != Any::class.java }.map { method ->
+                    val params = method.parameterTypes.joinToString(", ") { it.simpleName }
+                    "${method.name}($params): ${method.returnType.simpleName}"
+                }.sorted()
+                for (signature in signatures) appendLine("    $signature")
+            }
+            if (filterConstants) {
+                val fields = type.fields.filter { field ->
+                    val modifiers = field.modifiers
+                    Modifier.isPublic(modifiers) && Modifier.isStatic(modifiers) && Modifier.isFinal(modifiers) &&
+                        dimConstantKeywords.any { field.name.contains(it, ignoreCase = true) }
+                }.sortedBy { it.name }
+                appendLine("    constants: ${fields.size} total, ${fields.size.coerceAtMost(MAX_SDK_CONSTANTS)} shown")
+                for (field in fields.take(MAX_SDK_CONSTANTS)) {
+                    val value = try {
+                        if (field.type.isPrimitive || field.type == String::class.java) {
+                            when (val constant = field.get(null)) {
+                                is Byte -> "0x${constant.toUByte().toString(16)}"
+                                is Short -> "0x${constant.toUShort().toString(16)}"
+                                is Int -> "0x${constant.toUInt().toString(16)}"
+                                is Long -> "0x${constant.toULong().toString(16)}"
+                                else -> constant.toString()
+                            }
+                        } else {
+                            "<${field.type.simpleName}>"
+                        }
+                    } catch (_: IllegalAccessException) {
+                        "<unavailable>"
+                    } catch (_: LinkageError) {
+                        "<unavailable>"
+                    }
+                    appendLine("    ${field.name}=$value")
+                }
+            }
+        }.trimEnd()
+    } catch (_: ClassNotFoundException) {
+        "  $className: absent"
+    } catch (_: LinkageError) {
+        "  $className: absent"
+    } catch (_: SecurityException) {
+        "  $className: inaccessible"
+    }
+
+    private fun describeDisplays(dm: DisplayManager): String {
         val all = dm.displays.orEmpty()
         val presIds = dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)
             .orEmpty()
@@ -533,9 +625,69 @@ internal object Kx11ClusterFocusController {
                     "state=${d.state} valid=${d.isValid} presCat=$isPres presFlag=$hasPresFlag$hint",
             )
         }
-        val report = log.toString().trim()
+        return log.toString().trim()
+    }
+
+    @Suppress("DEPRECATION")
+    fun probeClusterSwitchServices(context: Context): String {
+        val app = context.applicationContext
+        val pm = app.packageManager
+        val targets = listOf(
+            "com.autolink.multiwindow.service/.MultiWindowService",
+            "com.geely.dimservice/.service.DimService",
+            "com.geely.naviService/.NaviService",
+            "com.autolink.diminteraction/.DIMNaviInteractioncService",
+        )
+        val report = buildString {
+            appendLine("[Cluster switch services] bindService flags=0")
+            for (target in targets) {
+                val component = requireNotNull(ComponentName.unflattenFromString(target))
+                val intent = Intent().setComponent(component)
+                val visible = runCatching { pm.getPackageInfo(component.packageName, 0) }.isSuccess
+                val service = runCatching { pm.resolveService(intent, 0)?.serviceInfo }.getOrNull()
+                append(
+                    "  $target packageVisible=$visible resolved=${service != null} " +
+                        "exported=${service?.exported ?: "unknown"} " +
+                        "permission=${if (service == null) "unknown" else service.permission ?: "none"} " +
+                        "bind=${probeSwitchServiceBinding(app, intent)}",
+                )
+                if (component.packageName == "com.geely.dimservice") {
+                    val menuIntent = Intent(DIM_MENU_SERVICE_ACTION).setPackage(component.packageName)
+                    val menu = runCatching { pm.resolveService(menuIntent, 0)?.serviceInfo }.getOrNull()
+                    val resolved = menu?.let { ComponentName(it.packageName, it.name).flattenToShortString() }
+                    append(" action=$DIM_MENU_SERVICE_ACTION actionResolved=${resolved ?: "none"}")
+                }
+                appendLine()
+            }
+        }.trimEnd()
         appendProbeLog(app, report)
         return report
+    }
+
+    private fun probeSwitchServiceBinding(app: Context, intent: Intent): String {
+        val connection = object : ServiceConnection {
+            private val closed = AtomicBoolean()
+            private val timeout = Runnable { unbind() }
+
+            override fun onServiceConnected(name: ComponentName, binder: IBinder) = unbind()
+            override fun onServiceDisconnected(name: ComponentName) = unbind()
+            override fun onNullBinding(name: ComponentName) = unbind()
+            override fun onBindingDied(name: ComponentName) = unbind()
+
+            fun unbind() {
+                if (!closed.compareAndSet(false, true)) return
+                mainHandler.removeCallbacks(timeout)
+                runCatching { app.unbindService(this) }
+            }
+
+            fun scheduleTimeout() {
+                if (!closed.get()) mainHandler.postDelayed(timeout, SWITCH_SERVICE_PROBE_TIMEOUT_MS)
+            }
+        }
+        // A zero-flags bind checks access without starting a stopped service.
+        val result = runCatching { app.bindService(intent, connection, 0) }
+        if (result.getOrNull() == true) connection.scheduleTimeout() else connection.unbind()
+        return result.fold(Boolean::toString) { it.javaClass.simpleName }
     }
 
     internal fun createOwnershipCallbackProxy(

@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
+import android.os.Build
 import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
@@ -8,6 +9,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], manifest = Config.NONE)
@@ -22,6 +24,22 @@ class MediaBufferPersistenceTest {
     @Test fun freshInstallUsesTheDefaultForBothTransports() {
         assertEquals(300, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
         assertEquals(300, AirPlayPersistence.loadMediaBufferMillis(context, wireless = false))
+    }
+
+    @Test fun kx11UsesTheLongerWirelessDefaultUntilTheUserSavesAValue() {
+        val originalModel = Build.MODEL
+        try {
+            ReflectionHelpers.setStaticField(Build::class.java, "MODEL", "KX11_A2")
+            assertEquals(500, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
+            assertEquals(300, AirPlayPersistence.loadMediaBufferMillis(context, wireless = false))
+
+            for (saved in listOf(300, 500, 1000)) {
+                AirPlayPersistence.saveMediaBufferMillis(context, wireless = true, millis = saved)
+                assertEquals(saved, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
+            }
+        } finally {
+            ReflectionHelpers.setStaticField(Build::class.java, "MODEL", originalModel)
+        }
     }
 
     @Test fun wiredAndWirelessAreSavedSeparately() {

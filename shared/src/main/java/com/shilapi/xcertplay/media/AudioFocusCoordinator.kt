@@ -152,9 +152,11 @@ internal class AudioFocusCoordinator(
     }
 
     /**
-     * While CarPlay is in the foreground on head units whose OEM media center hijacks wheel
-     * play/pause whenever no third-party app holds media focus (e.g. KX11_A2), retain media focus
-     * across transient pauses/app interruptions; release immediately once CarPlay leaves foreground.
+     * On head units such as KX11_A2, the OEM media center can start native music when audio focus
+     * becomes vacant. During a pause in the foreground or background, retain an existing CarPlay
+     * music focus request and mute the track locally to 0f. Enabling retention while paused leaves
+     * focus with the native source if CarPlay never acquired music focus or received
+     * [AudioManager.AUDIOFOCUS_LOSS].
      */
     @Synchronized fun setForegroundMediaFocusHold(hold: Boolean) {
         if (closed || holdMediaFocusWhilePaused == hold) return

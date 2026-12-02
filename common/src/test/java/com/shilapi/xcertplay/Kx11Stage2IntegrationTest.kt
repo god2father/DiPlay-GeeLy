@@ -1,11 +1,21 @@
 package com.shilapi.xcertplay
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.ServiceConnection
+import android.content.pm.ResolveInfo
+import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
+import android.os.Binder
+import android.os.Looper
 import android.view.Display
 import com.shilapi.xcertplay.airplay.CarPlayMediaButton
+import com.shilapi.xcertplay.cluster.Kx11ClusterFocusController
 import com.shilapi.xcertplay.hud.Kx11DimSettings
 import java.io.File
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -19,6 +29,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [30], manifest = Config.NONE)
@@ -104,6 +115,7 @@ class Kx11Stage2IntegrationTest {
     fun manifestsDeclareRequiredDimQueriesArtworkProviderAndWakeGuard() {
         val repoRoot = locateRepoRoot()
         val sharedManifest = File(repoRoot, "shared/src/main/AndroidManifest.xml").readText()
+        val queries = sharedManifest.substringAfter("<queries>").substringBefore("</queries>")
         val commonManifest = File(repoRoot, "common/src/main/AndroidManifest.xml").readText()
 
         assertTrue(
@@ -122,6 +134,8 @@ class Kx11Stage2IntegrationTest {
             "shared manifest must query GEELY_DIM_MENU_SERVICE action",
             sharedManifest.contains("android.intent.action.GEELY_DIM_MENU_SERVICE"),
         )
+        assertTrue(queries.contains("<package android:name=\"com.autolink.multiwindow.service\" />"))
+        assertTrue(queries.contains("<package android:name=\"com.geely.naviService\" />"))
         assertTrue(
             "common manifest must declare Kx11ArtworkProvider",
             commonManifest.contains("com.shilapi.xcertplay.Kx11ArtworkProvider"),
@@ -141,6 +155,184 @@ class Kx11Stage2IntegrationTest {
     }
 
     @Test
+    fun switchServiceProbeReportsMissingTargetsAlongsideDisplays() {
+        val targets = listOf(
+            "com.autolink.multiwindow.service/.MultiWindowService",
+            "com.geely.dimservice/.service.DimService",
+            "com.geely.naviService/.NaviService",
+            "com.autolink.diminteraction/.DIMNaviInteractioncService",
+        )
+        targets.forEach { target ->
+            shadowOf(app).declareComponentUnbindable(requireNotNull(ComponentName.unflattenFromString(target)))
+        }
+        val report = Kx11ClusterFocusController.probeAllDisplays(app)
+        assertTrue(report.startsWith("[Displays]"))
+        assertTrue(report.contains("[Cluster switch services] bindService flags=0"))
+        for (target in targets) {
+            assertTrue(
+                report,
+                report.contains("$target packageVisible=false resolved=false exported=unknown permission=unknown bind=false"),
+            )
+        }
+        assertTrue(report.contains("action=android.intent.action.GEELY_DIM_MENU_SERVICE actionResolved=none"))
+        assertTrue(report.substringAfter("[Cluster switch services]").contains("\n\n[AdaptAPI DIM interfaces]"))
+    }
+
+    @Test
+    fun adaptApiProbeReportsAbsentSdkClassesOnRobolectric() {
+        val report = Kx11ClusterFocusController.probeAdaptApiDimInterfaces(app)
+
+        assertTrue(report.startsWith("[AdaptAPI DIM interfaces]"))
+        assertTrue(report.contains("com.ecarx.xui.adaptapi.diminteraction.DimInteraction: absent"))
+    }
+
+    @Test
+    fun adaptApiProbeDescribesPublicMethodsAndFiltersConstants() {
+        val stub = DimSdkStub::class.java
+        val report = Kx11ClusterFocusController.describeSdkClass(
+            stub.name,
+            requireNotNull(stub.classLoader),
+            includeAllMethods = true,
+            filterConstants = true,
+        )
+
+        assertEquals(
+            listOf(
+                stub.name,
+                "getMode(): int",
+                "supportsMode(int, String): boolean",
+                "constants: 7 total, 7 shown",
+                "DIM_STATE=0x1a",
+                "MAP_STYLE=0x3c",
+                "MODE_LABEL=cluster",
+                "NAVI_STATE=0x2b",
+                "PROJ_STATE=0x5e",
+                "SCREEN_ID=0x4d",
+                "SWITCH_STATE=0x6f",
+            ),
+            report.lineSequence().map(String::trim).toList(),
+        )
+    }
+
+    class DimSdkStub {
+        fun supportsMode(mode: Int, display: String): Boolean = mode == DIM_STATE && display.isNotEmpty()
+
+        fun getMode(): Int = DIM_STATE
+
+        companion object {
+            const val DIM_STATE = 0x1a
+            const val NAVI_STATE = 0x2b
+            const val MAP_STYLE = 0x3c
+            const val MODE_LABEL = "cluster"
+            const val SCREEN_ID = 0x4dL
+            const val PROJ_STATE = 0x5e
+            const val SWITCH_STATE = 0x6f
+            const val SDK_VERSION = 1
+
+            @JvmField var DIM_MUTABLE = 0
+        }
+
+        @JvmField val dimInstance = 0
+    }
+
+    @Test
+    fun switchServiceProbeReportsBindingResultsAndUnbindsOnCallbackOrTimeout() {
+        val menu = requireNotNull(ComponentName.unflattenFromString("com.geely.dimservice/.service.DimService"))
+        val navi = requireNotNull(ComponentName.unflattenFromString("com.geely.naviService/.NaviService"))
+        val menuAction = Intent("android.intent.action.GEELY_DIM_MENU_SERVICE").setPackage(menu.packageName)
+        val service = ResolveInfo().apply {
+            serviceInfo = ServiceInfo().apply {
+                packageName = menu.packageName
+                name = menu.className
+                exported = true
+                permission = "test.permission.SWITCH_CLUSTER"
+            }
+        }
+        val pm = shadowOf(app.packageManager)
+        pm.addResolveInfoForIntent(Intent().setComponent(menu), service)
+        pm.addResolveInfoForIntent(menuAction, service)
+
+        val attempts = mutableMapOf<ComponentName, ServiceConnection>()
+        val unbound = mutableListOf<ServiceConnection>()
+        val context = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+
+            override fun bindService(intent: Intent, connection: ServiceConnection, flags: Int): Boolean {
+                assertEquals(0, flags)
+                val component = requireNotNull(intent.component)
+                assertNull(attempts.put(component, connection))
+                return when (component) {
+                    menu, navi -> true
+                    else -> if (component.packageName == "com.autolink.multiwindow.service") {
+                        throw SecurityException()
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            override fun unbindService(connection: ServiceConnection) {
+                unbound += connection
+            }
+        }
+
+        val report = Kx11ClusterFocusController.probeClusterSwitchServices(context)
+        assertEquals(4, attempts.size)
+        assertTrue(report, report.contains("resolved=true exported=true permission=test.permission.SWITCH_CLUSTER bind=true"))
+        assertTrue(report, report.contains("actionResolved=${menu.flattenToShortString()}"))
+        assertTrue(report, report.contains("bind=SecurityException"))
+        assertEquals(2, unbound.size)
+
+        val menuConnection = attempts.getValue(menu)
+        val naviConnection = attempts.getValue(navi)
+        menuConnection.onServiceConnected(menu, Binder())
+        assertTrue(menuConnection in unbound)
+        assertFalse(naviConnection in unbound)
+        shadowOf(Looper.getMainLooper()).idleFor(500, TimeUnit.MILLISECONDS)
+        assertEquals(1, unbound.count { it === menuConnection })
+        assertEquals(1, unbound.count { it === naviConnection })
+    }
+
+    @Test
+    fun switchingHostsCancelsForegroundLossAndIgnoresTheOldHostPausing() {
+        val a = Any()
+        val b = Any()
+        val looper = shadowOf(Looper.getMainLooper())
+        fun hostResumed() = ReflectionHelpers.getField<Boolean>(CarPlayMediaKeys, "hostResumed")
+
+        try {
+            CarPlayMediaKeys.onHostResumedChanged(a, true)
+            CarPlayMediaKeys.onHostResumedChanged(a, false)
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            assertTrue(hostResumed())
+
+            CarPlayMediaKeys.onHostResumedChanged(b, true)
+            looper.idleFor(500, TimeUnit.MILLISECONDS)
+            assertTrue(hostResumed())
+
+            CarPlayMediaKeys.onHostResumedChanged(a, false)
+            looper.idleFor(500, TimeUnit.MILLISECONDS)
+            assertTrue(hostResumed())
+
+            CarPlayMediaKeys.onHostResumedChanged(b, false)
+            looper.idleFor(100, TimeUnit.MILLISECONDS)
+            CarPlayMediaKeys.onHostResumedChanged(b, true)
+            looper.idleFor(500, TimeUnit.MILLISECONDS)
+            assertTrue(hostResumed())
+
+            CarPlayMediaKeys.onHostResumedChanged(b, false)
+            looper.idleFor(249, TimeUnit.MILLISECONDS)
+            assertTrue(hostResumed())
+            looper.idleFor(1, TimeUnit.MILLISECONDS)
+            assertFalse(hostResumed())
+        } finally {
+            CarPlayMediaKeys.onHostResumedChanged(a, false)
+            CarPlayMediaKeys.onHostResumedChanged(b, false)
+            looper.idleFor(250, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    @Test
     fun geelyMediaKeyInterceptionRespectsForegroundLockAndBackgroundPlayback() {
         // CarPlay foreground always owns wheel media keys, even after interruption or permanent focus loss.
         assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = true, carPlayPlaying = true))
@@ -148,13 +340,14 @@ class Kx11Stage2IntegrationTest {
         assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, carPlayPlaying = false))
         assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, carPlayPlaying = true))
 
-        // Background with CarPlay music actively playing keeps wheel media keys on CarPlay.
+        // Background playback and a paused session that still owns focus keep the wheel media keys.
         assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = true))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = true))
         assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = true))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = false))
 
-        // Background when CarPlay is paused/idle or permanently yielded to OEM hands wheel keys back to OEM.
+        // Without focus, background idle playback or permanent loss returns the wheel keys to the OEM.
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
-        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = false))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = true))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
     }

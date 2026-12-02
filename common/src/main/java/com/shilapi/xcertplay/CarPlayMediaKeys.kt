@@ -43,6 +43,7 @@ import kotlin.math.roundToInt
  */
 internal object CarPlayMediaKeys {
     private const val TAG = "DiPlay-MediaKeys"
+    internal const val HOST_PAUSE_DEBOUNCE_MS = 250L
     // Enough of the last steering keys to see one press end to end, but still one readable report.
     private const val BRIDGE_EVENT_LOG = 20
     private const val ACTIONS = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
@@ -72,6 +73,7 @@ internal object CarPlayMediaKeys {
     private var permanentFocusLost = false
     private var hostResumed = false
     private var resumedHostOwner: Any? = null
+    private var pendingHostPause: Runnable? = null
     private var lastBridgeInterceptMediaKeys: Boolean? = null
     /** Some car firmware never sends a gain callback after the phone call ends. */
     private var transientFocusInterrupted = false
@@ -208,29 +210,34 @@ internal object CarPlayMediaKeys {
         }
     }
 
-    /** Tracks whether CarPlayHostActivity is currently resumed in the foreground, scoped by host instance. */
+    /** Tracks DiPlay's foreground across projection and settings activity handoffs. */
     fun onHostResumedChanged(owner: Any, resumed: Boolean) {
-        val activeController: CarPlayController?
-        val currentResumed: Boolean
         synchronized(this) {
             if (resumed) {
+                pendingHostPause?.let(mainHandler::removeCallbacks)
+                pendingHostPause = null
                 resumedHostOwner = owner
-                if (hostResumed) return
-                hostResumed = true
+                if (!hostResumed) {
+                    hostResumed = true
+                    if (controller != null) syncGeelyInputLocked()
+                }
             } else {
                 if (resumedHostOwner !== owner) return
-                resumedHostOwner = null
-                if (!hostResumed) return
-                hostResumed = false
-            }
-            activeController = controller
-            currentResumed = hostResumed
-            if (controller != null) syncGeelyInputLocked()
-        }
-        if (activeController != null && Kx11ClusterDisplay.supported()) {
-            val background = CarPlayBackgroundSession.snapshot()
-            if (background?.controller === activeController) {
-                background.sink.setForegroundMediaFocusHold(currentResumed)
+                val expectedOwner = owner
+                pendingHostPause?.let(mainHandler::removeCallbacks)
+                val pause = object : Runnable {
+                    override fun run() {
+                        synchronized(this@CarPlayMediaKeys) {
+                            if (resumedHostOwner !== expectedOwner || pendingHostPause !== this) return
+                            resumedHostOwner = null
+                            hostResumed = false
+                            pendingHostPause = null
+                            if (controller != null) syncGeelyInputLocked()
+                        }
+                    }
+                }
+                pendingHostPause = pause
+                mainHandler.postDelayed(pause, HOST_PAUSE_DEBOUNCE_MS)
             }
         }
     }
@@ -1142,19 +1149,18 @@ internal object CarPlayMediaKeys {
     )
 
     /**
-     * Media-key interception policy for the Geely vehicle bridge:
-     * - While the CarPlay screen is in the foreground ([hostResumed]), steering-wheel media keys
-     *   always control CarPlay, even if playback was interrupted by another app.
-     * - When CarPlay is in the background, keep intercepting only while CarPlay music is actively
-     *   playing (and has not yielded permanently to an OEM audio source); otherwise release wheel
-     *   media keys back to the OEM head unit.
+     * In the foreground ([hostResumed]), steering-wheel media keys always control CarPlay.
+     * In the background, CarPlay keeps the keys while it owns audio focus, including after a pause,
+     * so the OEM media center cannot start its player with those keys. Active playback also keeps
+     * the keys until permanent focus loss. With no focus in the background, idle playback or
+     * permanent focus loss returns the keys to the OEM head unit immediately.
      */
     internal fun shouldInterceptGeelyMediaKeys(
         permanentFocusLost: Boolean,
         ownsAudioFocus: Boolean,
         hostResumed: Boolean,
         carPlayPlaying: Boolean,
-    ): Boolean = hostResumed || (carPlayPlaying && (!permanentFocusLost || ownsAudioFocus))
+    ): Boolean = hostResumed || ownsAudioFocus || (carPlayPlaying && !permanentFocusLost)
 
     internal fun shouldTriggerForegroundMediaResumeIntent(
         index: Int,

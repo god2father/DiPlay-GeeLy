@@ -249,20 +249,21 @@ internal class ClusterMapPresentation(
     }
 
     private fun createKx11ClassicThemedContent() {
-        // Keep classic 4 themed gauges strictly inside the factory safe-area bands.
-        val safe = Kx11ClusterDisplay.defaultSafeAreaRect()
-        val canvasHeight = safe.bottom - safe.top
-        val canvasWidth = minOf(safe.right - safe.left, canvasHeight * Kx11ClusterDisplay.STREAM_WIDTH / Kx11ClusterDisplay.STREAM_HEIGHT)
+        val canvasWidth = Kx11ClusterDisplay.STREAM_WIDTH
+        val canvasHeight = Kx11ClusterDisplay.STREAM_HEIGHT
         window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setBackgroundDrawable(ColorDrawable(Color.BLACK))
             clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             setGravity(Gravity.TOP or Gravity.LEFT)
             attributes = attributes.apply {
-                x = safe.left + (safe.right - safe.left - canvasWidth) / 2
-                y = safe.top
-                width = canvasWidth
-                height = canvasHeight
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                x = 0
+                y = 0
+                width = WindowManager.LayoutParams.MATCH_PARENT
+                height = WindowManager.LayoutParams.MATCH_PARENT
+                flags = flags or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
             }
         }
         val root = FrameLayout(context).apply {
