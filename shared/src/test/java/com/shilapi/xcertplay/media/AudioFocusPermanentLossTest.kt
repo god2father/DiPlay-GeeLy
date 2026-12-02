@@ -143,6 +143,65 @@ class AudioFocusPermanentLossTest {
         coordinator.close()
     }
 
+    @Test
+    fun foregroundMediaFocusHoldKeepsFocusAcrossPauseAndReleasesWhenBackgrounded() {
+        val ownershipHistory = mutableListOf<Boolean>()
+        val coordinator = AudioFocusCoordinator(
+            context = app,
+            enabled = true,
+            unifiedMediaOutput = true,
+            onOwnershipChanged = { ownershipHistory += it },
+        )
+        val track = musicTrack()
+        coordinator.setForegroundMediaFocusHold(true)
+        coordinator.acquire(track, AudioChannel.MEDIA, musicAttributes())
+        coordinator.onMediaPlaying(true)
+        assertTrue(ownershipHistory.last())
+
+        // Phone app interrupts music while CarPlay is in the foreground -> retain focus so OEM media
+        // center does not hijack wheel play/pause, while keeping local volume muted during pause.
+        coordinator.onMediaPlaying(false)
+        assertTrue(ownershipHistory.last())
+        assertEquals(0f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+
+        // Leaving CarPlay foreground while paused immediately releases focus back to OEM head unit.
+        coordinator.setForegroundMediaFocusHold(false)
+        assertFalse(ownershipHistory.last())
+
+        // Background playback resumes cleanly when CarPlay music starts again.
+        coordinator.onMediaPlaying(true)
+        assertTrue(ownershipHistory.last())
+        assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+
+        coordinator.close()
+    }
+
+    @Test
+    fun userMediaResumeIntentClearsSuppressionAndRegainsFocusAfterPermanentLoss() {
+        val ownershipHistory = mutableListOf<Boolean>()
+        val coordinator = AudioFocusCoordinator(
+            context = app,
+            enabled = true,
+            unifiedMediaOutput = true,
+            onOwnershipChanged = { ownershipHistory += it },
+        )
+        val track = musicTrack()
+        coordinator.acquire(track, AudioChannel.MEDIA, musicAttributes())
+        coordinator.onMediaPlaying(true)
+        assertTrue(ownershipHistory.last())
+
+        coordinator.onExternalFocusChange(AudioManager.AUDIOFOCUS_LOSS)
+        assertFalse(ownershipHistory.last())
+
+        // Pressing wheel play while in CarPlay foreground must clear mediaSuppressed and regain focus
+        // even if mediaPlaying never toggled through false -> true.
+        coordinator.onUserMediaResumeIntent()
+        assertTrue(ownershipHistory.last())
+        assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+
+        coordinator.close()
+    }
+
     @Implements(AudioTrack::class)
     class GainTrackingAudioTrack {
         @RealObject private lateinit var track: AudioTrack

@@ -140,21 +140,22 @@ class Kx11Stage2IntegrationTest {
     }
 
     @Test
-    fun geelyMediaKeyInterceptionRespectsPermanentFocusLossAndForegroundResumeGuard() {
-        // Normal playback or transient duck/interruption (permanentFocusLost=false) always keeps media keys.
-        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = true, otherMusicActive = false))
-        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = false, otherMusicActive = true))
+    fun geelyMediaKeyInterceptionRespectsForegroundLockAndBackgroundPlayback() {
+        // CarPlay foreground always owns wheel media keys, even after interruption or permanent focus loss.
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = true, carPlayPlaying = true))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = true, carPlayPlaying = false))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, carPlayPlaying = false))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, carPlayPlaying = true))
 
-        // After permanent AUDIOFOCUS_LOSS (OEM NetEase playing): release wheel media keys even if in foreground.
-        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, otherMusicActive = true))
-        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, otherMusicActive = true))
-        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, otherMusicActive = false))
+        // Background with CarPlay music actively playing keeps wheel media keys on CarPlay.
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = true))
+        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = true))
 
-        // Deadlock guard: OEM music stopped and driver returned to CarPlay foreground -> allow play key to resume CarPlay.
-        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = true, otherMusicActive = false))
-
-        // Regained audio focus -> always intercept media keys again.
-        assertTrue(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = true, hostResumed = false, otherMusicActive = false))
+        // Background when CarPlay is paused/idle or permanently yielded to OEM hands wheel keys back to OEM.
+        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
+        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = false))
+        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = true))
+        assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
     }
 
     @Test

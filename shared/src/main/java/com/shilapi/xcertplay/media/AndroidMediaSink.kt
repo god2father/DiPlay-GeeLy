@@ -877,6 +877,14 @@ class AndroidMediaSink(
         audioFocusCoordinator.onMediaPlaying(playing)
     }
 
+    fun setForegroundMediaFocusHold(hold: Boolean) {
+        audioFocusCoordinator.setForegroundMediaFocusHold(hold)
+    }
+
+    fun onUserMediaResumeIntent() {
+        audioFocusCoordinator.onUserMediaResumeIntent()
+    }
+
     // carlito | The controller owns pause/resume; the sink owns immediate local music suppression.
     fun setSpeechPlaybackListener(listener: ((Boolean) -> Unit)?) {
         audioFocusCoordinator.setSpeechPlaybackListener(listener)

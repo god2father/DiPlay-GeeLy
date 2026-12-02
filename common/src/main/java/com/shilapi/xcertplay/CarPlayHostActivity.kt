@@ -5793,6 +5793,9 @@ open class CarPlayHostActivity : ComponentActivity() {
         snapshot.sink.setPermanentAudioFocusLossListener {
             CarPlayMediaKeys.onPermanentAudioFocusLost(snapshot.controller)
         }
+        if (Kx11ClusterDisplay.supported()) {
+            snapshot.sink.setForegroundMediaFocusHold(hostAppearanceResumed)
+        }
         sessionDisplay = snapshot.display
         // The hotspot came up under the host that started this session; the menu keeps naming it.
         CarPlayBackgroundSession.hotspotReady?.let {
@@ -5969,6 +5972,9 @@ open class CarPlayHostActivity : ComponentActivity() {
         }
         renderer.setPermanentAudioFocusLossListener {
             CarPlayMediaKeys.onPermanentAudioFocusLost(next)
+        }
+        if (Kx11ClusterDisplay.supported()) {
+            renderer.setForegroundMediaFocusHold(hostAppearanceResumed)
         }
         resetSidePanel() // a new session starts without the side panel
         updateClusterMapShown()

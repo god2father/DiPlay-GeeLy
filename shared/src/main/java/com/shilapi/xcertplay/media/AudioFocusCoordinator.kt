@@ -40,6 +40,7 @@ internal class AudioFocusCoordinator(
     private var mediaAttributes: AudioAttributes? = null
     private var mediaSuppressed = false
     private var mediaPlaying: Boolean? = null
+    private var holdMediaFocusWhilePaused = false
     private var externalCall = false
     private var nativeBluetoothPlaying = false
     private var ownership: Boolean? = null
@@ -150,6 +151,26 @@ internal class AudioFocusCoordinator(
         if (playing && wasPlaying != true && !focusHeld && requestedChannel == AudioChannel.MEDIA) requestCurrentFocus()
     }
 
+    /**
+     * While CarPlay is in the foreground on head units whose OEM media center hijacks wheel
+     * play/pause whenever no third-party app holds media focus (e.g. KX11_A2), retain media focus
+     * across transient pauses/app interruptions; release immediately once CarPlay leaves foreground.
+     */
+    @Synchronized fun setForegroundMediaFocusHold(hold: Boolean) {
+        if (closed || holdMediaFocusWhilePaused == hold) return
+        holdMediaFocusWhilePaused = hold
+        refreshRequest()
+    }
+
+    /** Explicit steering-wheel play/skip pressed while CarPlay is in the foreground. */
+    @Synchronized fun onUserMediaResumeIntent() {
+        if (closed) return
+        mediaSuppressed = false
+        if (mediaPlaying == false) mediaPlaying = null
+        refreshRequest()
+        if (!focusHeld && requestedChannel == AudioChannel.MEDIA) requestCurrentFocus()
+    }
+
     @Synchronized fun priorityVoiceActive(): Boolean {
         if (externalCall || captures.isNotEmpty()) return true
         val now = SystemClock.elapsedRealtime()
@@ -227,10 +248,11 @@ internal class AudioFocusCoordinator(
             return
         }
         val entries = if (unifiedMediaOutput) captures.values + active.values else active.values + captures.values
+        val keepMediaFocus = !nativeBluetoothPlaying && !mediaSuppressed && (mediaPlaying != false || holdMediaFocusWhilePaused)
         val primary = entries.filter {
-            it.channel != AudioChannel.NAVIGATION && (!it.music || !nativeBluetoothPlaying && !mediaSuppressed && mediaPlaying != false)
+            it.channel != AudioChannel.NAVIGATION && (!it.music || keepMediaFocus)
         }.maxByOrNull { it.channel.priority() * 2 + if (it.channel == AudioChannel.MEDIA && !it.music) 1 else 0 }
-            ?: mediaAttributes?.takeIf { !nativeBluetoothPlaying && !mediaSuppressed && mediaPlaying != false }?.let { Entry(AudioChannel.MEDIA, it) }
+            ?: mediaAttributes?.takeIf { keepMediaFocus }?.let { Entry(AudioChannel.MEDIA, it) }
             ?: active.values.firstOrNull { it.channel == AudioChannel.NAVIGATION }
         if (primary == null) { abandonRequest(); applyVolumes(); return }
         if (request != null && requestedChannel == primary.channel && requestedAttributes == primary.attributes) { applyVolumes(); return }
