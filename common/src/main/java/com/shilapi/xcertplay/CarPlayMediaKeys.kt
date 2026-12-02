@@ -493,7 +493,7 @@ internal object CarPlayMediaKeys {
                 noteBridgeEvent("$label -> dropped, $operation is bound to another key")
                 return@post
             }
-            if (operation in setOf("play_pause", "next", "previous") && !shouldInterceptMediaKeysLocked()) {
+            if (operation in setOf("play_pause", "next", "previous") && !synchronized(this) { shouldInterceptMediaKeysLocked() }) {
                 noteBridgeEvent("$label -> dropped, native audio owns media keys")
                 return@post
             }
@@ -967,30 +967,11 @@ internal object CarPlayMediaKeys {
     private fun send(index: Int, source: String) {
         val group = if (source in listOf("oneos", "ecarx", "vehicle_bridge", "logcat", "broadcast")) source else "media_session"
         val now = SystemClock.elapsedRealtime()
-        val resumeTarget = synchronized(this) {
+        synchronized(this) {
             if (learning != null || now < suppressedUntil) return
             if (lastSentButton == index && group != lastSentSource && now - lastSentAt < 120L) return
             resumeAfterSpeech = false
             lastSentButton = index; lastSentSource = group; lastSentAt = now
-            val isMediaControl = index == CarPlayMediaButton.PLAY_PAUSE ||
-                index == CarPlayMediaButton.PLAY ||
-                index == CarPlayMediaButton.NEXT ||
-                index == CarPlayMediaButton.PREVIOUS
-            if (isMediaControl && hostResumed) {
-                if (permanentFocusLost) {
-                    permanentFocusLost = false
-                    syncGeelyInputLocked()
-                }
-                controller
-            } else {
-                null
-            }
-        }
-        if (resumeTarget != null) {
-            val background = CarPlayBackgroundSession.snapshot()
-            if (background?.controller === resumeTarget) {
-                background.sink.onUserMediaResumeIntent()
-            }
         }
         // While the car's video player is on screen the wheel drives it: a CarPlay play/pause would
         // make the iPhone end the video session.
@@ -999,9 +980,33 @@ internal object CarPlayMediaKeys {
             WheelKeyLog.note("media key $source -> car video player $index")
             return
         }
-        val sent = synchronized(this) { controller }?.sendMediaButton(index) ?: false
+        val target = synchronized(this) { controller }
+        val sent = target?.sendMediaButton(index) ?: false
         Log.i(TAG, "media key $source -> CarPlay $index sent=$sent")
         WheelKeyLog.note("media key $source -> CarPlay $index sent=$sent")
+        if (!sent) return
+        val shouldResume = synchronized(this) {
+            controller === target && shouldTriggerForegroundMediaResumeIntent(
+                index = index,
+                hostResumed = hostResumed,
+                permanentFocusLost = permanentFocusLost,
+                carPlayPlaying = isCarPlayPlayingLocked(),
+            )
+        }
+        if (!shouldResume) return
+
+        val background = CarPlayBackgroundSession.snapshot()
+        if (background?.controller === target) background.sink.onUserMediaResumeIntent()
+        synchronized(this) {
+            // An ownership change normally restores the cluster card. These cases have no new callback.
+            if (controller === target && permanentFocusLost &&
+                (coordinatorOwnsAudioFocus || background?.controller !== target)
+            ) {
+                permanentFocusLost = false
+                syncGeelyInputLocked()
+                publishKx11ClusterMediaLocked()
+            }
+        }
     }
 
     private fun notUsed(source: String) {
@@ -1150,6 +1155,18 @@ internal object CarPlayMediaKeys {
         hostResumed: Boolean,
         carPlayPlaying: Boolean,
     ): Boolean = hostResumed || (carPlayPlaying && (!permanentFocusLost || ownsAudioFocus))
+
+    internal fun shouldTriggerForegroundMediaResumeIntent(
+        index: Int,
+        hostResumed: Boolean,
+        permanentFocusLost: Boolean,
+        carPlayPlaying: Boolean,
+    ): Boolean = hostResumed && when (index) {
+        CarPlayMediaButton.PLAY -> true
+        CarPlayMediaButton.PLAY_PAUSE, CarPlayMediaButton.NEXT, CarPlayMediaButton.PREVIOUS ->
+            permanentFocusLost || !carPlayPlaying
+        else -> false
+    }
 
     internal fun filterGeelyBridgeKeys(baseKeys: IntArray, interceptMediaKeys: Boolean): IntArray =
         if (interceptMediaKeys) baseKeys else baseKeys.filterNot { it in GEELY_MEDIA_KEY_CODES }.toIntArray()

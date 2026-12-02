@@ -3,6 +3,7 @@ package com.shilapi.xcertplay
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.view.Display
+import com.shilapi.xcertplay.airplay.CarPlayMediaButton
 import com.shilapi.xcertplay.hud.Kx11DimSettings
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -156,6 +157,55 @@ class Kx11Stage2IntegrationTest {
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = true, hostResumed = false, carPlayPlaying = false))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = true))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
+    }
+
+    @Test
+    fun foregroundMediaResumeIntentDistinguishesPlayPauseAndTrackChanges() {
+        val toggleAndTrackButtons = listOf(
+            CarPlayMediaButton.PLAY_PAUSE,
+            CarPlayMediaButton.NEXT,
+            CarPlayMediaButton.PREVIOUS,
+        )
+        for (button in toggleAndTrackButtons) {
+            assertTrue(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+                button, hostResumed = true, permanentFocusLost = false, carPlayPlaying = false,
+            ))
+            assertFalse(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+                button, hostResumed = true, permanentFocusLost = false, carPlayPlaying = true,
+            ))
+            for (playing in listOf(false, true)) {
+                assertTrue(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+                    button, hostResumed = true, permanentFocusLost = true, carPlayPlaying = playing,
+                ))
+            }
+        }
+
+        assertTrue(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+            CarPlayMediaButton.PLAY, hostResumed = true, permanentFocusLost = false, carPlayPlaying = true,
+        ))
+        assertFalse(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+            CarPlayMediaButton.PAUSE, hostResumed = true, permanentFocusLost = true, carPlayPlaying = false,
+        ))
+    }
+
+    @Test
+    fun backgroundMediaButtonsNeverTriggerForegroundResumeIntent() {
+        val buttons = listOf(
+            CarPlayMediaButton.PLAY,
+            CarPlayMediaButton.PAUSE,
+            CarPlayMediaButton.PLAY_PAUSE,
+            CarPlayMediaButton.NEXT,
+            CarPlayMediaButton.PREVIOUS,
+        )
+        for (button in buttons) {
+            for (lost in listOf(false, true)) {
+                for (playing in listOf(false, true)) {
+                    assertFalse(CarPlayMediaKeys.shouldTriggerForegroundMediaResumeIntent(
+                        button, hostResumed = false, permanentFocusLost = lost, carPlayPlaying = playing,
+                    ))
+                }
+            }
+        }
     }
 
     @Test

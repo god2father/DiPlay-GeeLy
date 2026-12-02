@@ -8,6 +8,8 @@ import android.media.AudioTrack
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -33,8 +35,10 @@ class AudioFocusPermanentLossTest {
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         .build()
 
-    private fun musicTrack(): AudioTrack = AudioTrack.Builder()
-        .setAudioAttributes(musicAttributes())
+    private fun musicTrack(): AudioTrack = audioTrack(musicAttributes())
+
+    private fun audioTrack(attributes: AudioAttributes): AudioTrack = AudioTrack.Builder()
+        .setAudioAttributes(attributes)
         .setAudioFormat(
             AudioFormat.Builder()
                 .setSampleRate(48000)
@@ -144,7 +148,7 @@ class AudioFocusPermanentLossTest {
     }
 
     @Test
-    fun foregroundMediaFocusHoldKeepsFocusAcrossPauseAndReleasesWhenBackgrounded() {
+    fun foregroundMediaFocusHoldRetainsOnlyAnExistingRequestWhilePaused() {
         val ownershipHistory = mutableListOf<Boolean>()
         val coordinator = AudioFocusCoordinator(
             context = app,
@@ -157,18 +161,51 @@ class AudioFocusPermanentLossTest {
         coordinator.acquire(track, AudioChannel.MEDIA, musicAttributes())
         coordinator.onMediaPlaying(true)
         assertTrue(ownershipHistory.last())
+        val audioManager = shadowOf(manager)
+        val playingRequest = audioManager.lastAudioFocusRequest
 
         // Phone app interrupts music while CarPlay is in the foreground -> retain focus so OEM media
         // center does not hijack wheel play/pause, while keeping local volume muted during pause.
         coordinator.onMediaPlaying(false)
         assertTrue(ownershipHistory.last())
         assertEquals(0f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+        assertSame(playingRequest, audioManager.lastAudioFocusRequest)
 
         // Leaving CarPlay foreground while paused immediately releases focus back to OEM head unit.
         coordinator.setForegroundMediaFocusHold(false)
         assertFalse(ownershipHistory.last())
+        assertSame(playingRequest.audioFocusRequest, audioManager.lastAbandonedAudioFocusRequest)
+
+        // Returning to CarPlay to view navigation must leave OEM music playing.
+        coordinator.setForegroundMediaFocusHold(true)
+        assertFalse(ownershipHistory.last())
+        assertSame(playingRequest, audioManager.lastAudioFocusRequest)
+        assertEquals(0f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
+
+        val speechAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val speechTrack = audioTrack(speechAttributes)
+        coordinator.acquire(speechTrack, AudioChannel.MEDIA, speechAttributes)
+        val speechRequest = audioManager.lastAudioFocusRequest
+        assertEquals(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT, speechRequest.durationHint)
+        assertTrue(ownershipHistory.last())
+
+        coordinator.release(speechTrack)
+        assertFalse(ownershipHistory.last())
+        assertSame(speechRequest.audioFocusRequest, audioManager.lastAbandonedAudioFocusRequest)
+        assertSame(speechRequest, audioManager.lastAudioFocusRequest)
+
+        coordinator.onUserMediaResumeIntent()
+        assertTrue(ownershipHistory.last())
+        assertNotSame(speechRequest, audioManager.lastAudioFocusRequest)
+        assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)
 
         // Background playback resumes cleanly when CarPlay music starts again.
+        coordinator.onMediaPlaying(false)
+        coordinator.setForegroundMediaFocusHold(false)
+        assertFalse(ownershipHistory.last())
         coordinator.onMediaPlaying(true)
         assertTrue(ownershipHistory.last())
         assertEquals(1f, GainTrackingAudioTrack.gains[track]!!.last(), 0.001f)

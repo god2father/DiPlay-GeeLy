@@ -248,7 +248,9 @@ internal class AudioFocusCoordinator(
             return
         }
         val entries = if (unifiedMediaOutput) captures.values + active.values else active.values + captures.values
-        val keepMediaFocus = !nativeBluetoothPlaying && !mediaSuppressed && (mediaPlaying != false || holdMediaFocusWhilePaused)
+        val retainExistingMediaFocus = holdMediaFocusWhilePaused && request != null &&
+            requestedChannel == AudioChannel.MEDIA && requestedAttributes == mediaAttributes
+        val keepMediaFocus = !nativeBluetoothPlaying && !mediaSuppressed && (mediaPlaying != false || retainExistingMediaFocus)
         val primary = entries.filter {
             it.channel != AudioChannel.NAVIGATION && (!it.music || keepMediaFocus)
         }.maxByOrNull { it.channel.priority() * 2 + if (it.channel == AudioChannel.MEDIA && !it.music) 1 else 0 }
