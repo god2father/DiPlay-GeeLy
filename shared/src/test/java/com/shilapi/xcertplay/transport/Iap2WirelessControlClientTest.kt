@@ -14,6 +14,13 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class Iap2WirelessControlClientTest {
+    @Test fun malformedTransportIdentifierDiagnosticDoesNotThrowOrExposePayload() {
+        val payload = Iap2ParameterList.of(Iap2Parameter(0, "device\u0000other\u0000".encodeToByteArray())).encode()
+        val diagnostic = Iap2WirelessControlClient.deviceTransportIdentifierDiagnostic(Iap2Frame(0x4e0e, payload))
+        assertTrue(diagnostic.contains("decode=failed"))
+        assertFalse(diagnostic.contains("other"))
+    }
+
     @Test fun startSessionEventRequiresSuccessfulSendAndFollowsTheWrite() {
         var sent = false
         var events = 0

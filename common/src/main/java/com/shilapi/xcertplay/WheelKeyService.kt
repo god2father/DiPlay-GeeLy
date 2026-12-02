@@ -106,6 +106,10 @@ class WheelKeyService : AccessibilityService() {
     override fun onServiceConnected() {
         lastObservedDoubleSiriEvent = null
         running = this
+        if (Kx11ClusterDisplay.supported()) serviceInfo?.let { info ->
+            info.eventTypes = info.eventTypes or AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+            serviceInfo = info
+        }
         NavigationWheelSettings.recordAuthorization(this)
         CarPlayCallKeys.install(this)
         // Lets the watcher for other apps' calls run whenever this accessibility service does.
@@ -147,7 +151,11 @@ class WheelKeyService : AccessibilityService() {
         super.onDestroy()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || !Kx11ClusterDisplay.supported()) return
+        val pkg = foregroundWindowPackage(this, event.packageName) ?: return
+        CarPlayMediaKeys.onForegroundPackageChanged(pkg)
+    }
 
     override fun onInterrupt() { settingsChanged() }
 
@@ -366,7 +374,8 @@ class WheelKeyService : AccessibilityService() {
     }
 
     private fun mediaPress(role: WheelZoomSettings.Role?, calling: Boolean): WheelZoomKeys.Action? {
-        if (role != WheelZoomSettings.Role.MEDIA_PLAY_PAUSE || calling || session() == null) return null
+        if (role != WheelZoomSettings.Role.MEDIA_PLAY_PAUSE || calling || session() == null ||
+            (Kx11ClusterDisplay.supported() && CarPlayMediaKeys.nativeMediaOwnsWheelKeys())) return null
         note("Remapped wheel media play/pause sent=${sendMedia(CarPlayMediaButton.PLAY_PAUSE)}")
         return WheelZoomKeys.Action.CONSUME
     }
@@ -497,6 +506,13 @@ class WheelKeyService : AccessibilityService() {
         private val restoring = AtomicBoolean(false)
 
         fun connected(): Boolean = running != null
+
+        internal fun foregroundWindowPackage(context: Context, rawPackage: CharSequence?): String? {
+            val pkg = rawPackage?.toString()?.takeIf { it.isNotBlank() } ?: return null
+            if (pkg == "android" || pkg == "com.android.systemui") return null
+            val inputMethod = Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+            return pkg.takeUnless { inputMethod?.substringBefore('/') == it }
+        }
 
         /** The window uses this to avoid duplicating an event that the bound input filter processed. */
         internal fun observedDoubleSiri(event: KeyEvent): Boolean =

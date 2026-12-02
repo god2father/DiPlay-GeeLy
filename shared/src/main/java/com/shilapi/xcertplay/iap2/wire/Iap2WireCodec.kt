@@ -125,7 +125,10 @@ object Iap2WireCodec {
         if (payload.isEmpty() || payload.last() != 0.toByte()) {
             throw Iap2ProtocolException("CSM string is not NUL terminated")
         }
-        return payload.copyOf(payload.size - 1).decodeToString()
+        if (payload.indexOf(0) != payload.lastIndex) {
+            throw Iap2ProtocolException("CSM string contains embedded NUL")
+        }
+        return payload.decodeToString(endIndex = payload.lastIndex)
     }
 
     fun readStrings(payload: ByteArray): List<String> {

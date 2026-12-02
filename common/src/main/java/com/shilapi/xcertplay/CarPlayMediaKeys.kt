@@ -1,5 +1,7 @@
 ﻿package com.shilapi.xcertplay
 
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -44,6 +46,7 @@ import kotlin.math.roundToInt
 internal object CarPlayMediaKeys {
     private const val TAG = "DiPlay-MediaKeys"
     internal const val HOST_PAUSE_DEBOUNCE_MS = 250L
+    private const val FOREGROUND_LOOKBACK_MS = 5 * 60_000L
     // Enough of the last steering keys to see one press end to end, but still one readable report.
     private const val BRIDGE_EVENT_LOG = 20
     private const val ACTIONS = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
@@ -72,6 +75,8 @@ internal object CarPlayMediaKeys {
     private var coordinatorOwnsAudioFocus = false
     private var permanentFocusLost = false
     private var hostResumed = false
+    private var foregroundPackage: String? = null
+    private var lastWindowEventAt: Long? = null
     private var resumedHostOwner: Any? = null
     private var pendingHostPause: Runnable? = null
     private var lastBridgeInterceptMediaKeys: Boolean? = null
@@ -208,6 +213,43 @@ internal object CarPlayMediaKeys {
             Log.i(TAG, "permanent audio focus lost -> CarPlay PAUSE sent=$sent")
             WheelKeyLog.note("permanent audio focus lost -> CarPlay PAUSE sent=$sent")
         }
+    }
+
+    fun onForegroundPackageChanged(packageName: String) = synchronized(this) {
+        lastWindowEventAt = SystemClock.elapsedRealtime()
+        updateForegroundPackageLocked(packageName)
+    }
+
+    fun nativeMediaOwnsWheelKeys(): Boolean = synchronized(this) {
+        !hostResumed && isOemMediaAppPackage(foregroundPackage)
+    }
+
+    private fun updateForegroundPackageLocked(packageName: String?) {
+        val wasOemMedia = isOemMediaAppPackage(foregroundPackage)
+        foregroundPackage = packageName
+        if (controller != null && wasOemMedia != isOemMediaAppPackage(packageName)) syncGeelyInputLocked()
+    }
+
+    private fun refreshForegroundOnSteeringKeyLocked() {
+        if (hostResumed || !Kx11ClusterDisplay.supported()) return
+        if (WheelKeyService.connected() &&
+            lastWindowEventAt?.let { SystemClock.elapsedRealtime() - it < FOREGROUND_LOOKBACK_MS } == true) return
+        val context = appContext ?: return
+        val packageName = runCatching {
+            val now = System.currentTimeMillis()
+            val events = context.getSystemService(UsageStatsManager::class.java)
+                ?.queryEvents(now - FOREGROUND_LOOKBACK_MS, now) ?: return@runCatching null
+            val event = UsageEvents.Event()
+            var latestPackage: String? = null
+            while (events.getNextEvent(event)) {
+                // ACTIVITY_RESUMED and the legacy MOVE_TO_FOREGROUND have the same event value.
+                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                    latestPackage = WheelKeyService.foregroundWindowPackage(context, event.packageName) ?: latestPackage
+                }
+            }
+            latestPackage
+        }.getOrNull()
+        updateForegroundPackageLocked(packageName)
     }
 
     /** Tracks DiPlay's foreground across projection and settings activity handoffs. */
@@ -477,6 +519,7 @@ internal object CarPlayMediaKeys {
                 noteBridgeEvent("$label -> map zoom")
                 return@post
             }
+            if (learning == null) synchronized(this) { refreshForegroundOnSteeringKeyLocked() }
             if (learning != null || steeringProfile?.bindings?.any { it.isVendorInput } == true) {
                 onObservedKey(SteeringObservedKey(event.keyCode, event.action, source))
                 noteBridgeEvent("$label -> observed")
@@ -500,7 +543,7 @@ internal object CarPlayMediaKeys {
                 noteBridgeEvent("$label -> dropped, $operation is bound to another key")
                 return@post
             }
-            if (operation in setOf("play_pause", "next", "previous") && !synchronized(this) { shouldInterceptMediaKeysLocked() }) {
+            if (operation in MEDIA_OPERATIONS && !synchronized(this) { shouldInterceptMediaKeysLocked() }) {
                 noteBridgeEvent("$label -> dropped, native audio owns media keys")
                 return@post
             }
@@ -570,6 +613,7 @@ internal object CarPlayMediaKeys {
         ownsAudioFocus = coordinatorOwnsAudioFocus || focusHeld,
         hostResumed = hostResumed,
         carPlayPlaying = isCarPlayPlayingLocked(),
+        oemMediaAppForeground = isOemMediaAppPackage(foregroundPackage),
     )
 
     private fun syncBridgeInterceptionIfChangedLocked() {
@@ -588,7 +632,13 @@ internal object CarPlayMediaKeys {
         val activeBaseKeys = if (learning != null) {
             emptyList()
         } else {
-            filterGeelyBridgeKeys(bridgeBaseKeys, interceptMediaKeys).toList()
+            val keys = filterGeelyBridgeKeys(bridgeBaseKeys, interceptMediaKeys).toList()
+            if (!hostResumed && isOemMediaAppPackage(foregroundPackage)) {
+                val customMediaKeys = steeringProfile?.bindings.orEmpty()
+                    .filter { it.isVendorInput && it.operation in MEDIA_OPERATIONS }
+                    .map { GeelySteeringKeyCodes.canonicalize(it.keyCode) ?: it.keyCode }
+                keys - customMediaKeys.toSet()
+            } else keys
         }
         val effectiveKeys = if (learning != null) {
             intArrayOf()
@@ -751,6 +801,7 @@ internal object CarPlayMediaKeys {
     }
 
     private fun sendSteeringOperation(operation: String, source: String) {
+        if (operation in MEDIA_OPERATIONS && nativeMediaOwnsWheelKeys()) return
         when (operation) {
             "play_pause" -> send(CarPlayMediaButton.PLAY_PAUSE, source)
             "next" -> send(CarPlayMediaButton.NEXT, source)
@@ -1140,6 +1191,19 @@ internal object CarPlayMediaKeys {
     private const val MAX_ARTWORK_SOURCE_DIMENSION = 8_192
     private const val MAX_CACHED_ARTWORK = 4
 
+    private val MEDIA_OPERATIONS = setOf("play_pause", "next", "previous")
+    private val OEM_MEDIA_PACKAGES = setOf(
+        "com.netease.cloudmusic.iot", "com.netease.cloudmusic",
+        "com.tencent.qqmusiccar", "com.tencent.qqmusic",
+        "com.kugou.android.auto", "com.kugou.android", "cn.kuwo.kwmusiccar",
+        "com.ximalaya.ting.android.car", "com.geely.multimedia",
+        "com.ecarx.multimedia", "com.ecarx.mediacenter", "com.autolink.music",
+        "com.autolink.radio", "com.geely.radio", "com.geely.btmusic", "com.ecarx.btmusic",
+    )
+
+    internal fun isOemMediaAppPackage(packageName: String?): Boolean =
+        packageName != null && packageName in OEM_MEDIA_PACKAGES
+
     internal val GEELY_MEDIA_KEY_CODES: Set<Int> = setOf(
         GeelySteeringKeyCodes.MEDIA_PLAY_PAUSE,
         GeelySteeringKeyCodes.MEDIA_NEXT,
@@ -1151,7 +1215,7 @@ internal object CarPlayMediaKeys {
     /**
      * In the foreground ([hostResumed]), steering-wheel media keys always control CarPlay.
      * In the background, CarPlay keeps the keys while it owns audio focus, including after a pause,
-     * so the OEM media center cannot start its player with those keys. Active playback also keeps
+     * until the driver opens an OEM media app. Active playback also keeps
      * the keys until permanent focus loss. With no focus in the background, idle playback or
      * permanent focus loss returns the keys to the OEM head unit immediately.
      */
@@ -1160,7 +1224,9 @@ internal object CarPlayMediaKeys {
         ownsAudioFocus: Boolean,
         hostResumed: Boolean,
         carPlayPlaying: Boolean,
-    ): Boolean = hostResumed || ownsAudioFocus || (carPlayPlaying && !permanentFocusLost)
+        oemMediaAppForeground: Boolean = false,
+    ): Boolean = hostResumed || (!oemMediaAppForeground &&
+        (ownsAudioFocus || (carPlayPlaying && !permanentFocusLost)))
 
     internal fun shouldTriggerForegroundMediaResumeIntent(
         index: Int,

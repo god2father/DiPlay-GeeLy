@@ -2,6 +2,7 @@ package com.shilapi.xcertplay
 
 import android.content.Context
 import com.shilapi.xcertplay.adb.LocalAdb
+import com.shilapi.xcertplay.hud.Kx11DimSettings
 import com.shilapi.xcertplay.network.CarHotspotSettings
 import org.junit.Assert.*
 import org.junit.Before
@@ -23,6 +24,7 @@ class Kx11ProjectionDefaultsTest {
         app.getSharedPreferences("vehicle_map_projection", Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("geely_projection_layout", Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("diplay_kx11_migrations", Context.MODE_PRIVATE).edit().clear().commit()
+        app.getSharedPreferences("diplay_kx11_dim", Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     @Test
@@ -68,6 +70,45 @@ class Kx11ProjectionDefaultsTest {
         assertTrue(AirPlayPersistence.loadClusterMapEnabled(app))
         assertTrue(GeelyHudProjection.threeFingerEnabled(app))
         assertTrue(AirPlayPersistence.loadAdbClusterEnabled(app))
+        assertFalse(migrations().getBoolean("kx11_cluster_bandwidth_v1", false))
+    }
+
+    @Test
+    fun clearsResidualClusterStreamAfterHudMigrationAndPreservesLaterOptIn() {
+        migrations().edit().putBoolean("kx11_hud_reset_v2", true).commit()
+        AirPlayPersistence.saveGeelyHudEnabled(app, true)
+        AirPlayPersistence.saveClusterMapEnabled(app, true)
+
+        assertTrue(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+        assertTrue(migrations().getBoolean("kx11_cluster_bandwidth_v1", false))
+        assertFalse(AirPlayPersistence.loadClusterMapEnabled(app))
+        assertTrue(AirPlayPersistence.loadGeelyHudEnabled(app))
+
+        AirPlayPersistence.saveClusterMapEnabled(app, true)
+        assertFalse(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+        assertTrue(AirPlayPersistence.loadClusterMapEnabled(app))
+    }
+
+    @Test
+    fun olderFullNavigationSyncCannotRestoreTheHiddenStream() {
+        migrations().edit().putBoolean("kx11_hud_reset_v2", true).commit()
+        AirPlayPersistence.saveClusterMapEnabled(app, true)
+        Kx11DimSettings.setClusterFullNaviLayoutEnabled(app, true)
+
+        assertTrue(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+        assertFalse(Kx11ClusterDisplay.syncFullNaviClusterMapEnabled(app, model = "KX11_A2"))
+        assertFalse(AirPlayPersistence.loadClusterMapEnabled(app))
+    }
+
+    @Test
+    fun preservesClusterStreamWhenTheCustomThemeIsEnabled() {
+        migrations().edit().putBoolean("kx11_hud_reset_v2", true).commit()
+        Kx11ClusterThemeSettings.setEnabled(app, true)
+        AirPlayPersistence.saveClusterMapEnabled(app, true)
+
+        assertTrue(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+        assertTrue(AirPlayPersistence.loadClusterMapEnabled(app))
+        assertTrue(migrations().getBoolean("kx11_cluster_bandwidth_v1", false))
     }
 
     @Test
@@ -80,4 +121,6 @@ class Kx11ProjectionDefaultsTest {
         assertTrue(CarHotspotSettings.visible(kx11Supported, LocalAdb.Access.NOT_APPROVED))
         assertFalse(CarHotspotSettings.visible(kx11Supported, LocalAdb.Access.UNREACHABLE))
     }
+
+    private fun migrations() = app.getSharedPreferences("diplay_kx11_migrations", Context.MODE_PRIVATE)
 }

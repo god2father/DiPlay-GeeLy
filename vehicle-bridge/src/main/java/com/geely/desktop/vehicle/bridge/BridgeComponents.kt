@@ -118,7 +118,7 @@ internal object SelfGrant {
         "android.permission.WRITE_SECURE_SETTINGS",
         "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
     )
-    private val APPOPS = listOf("RUN_IN_BACKGROUND", "ACTIVATE_VPN", "SYSTEM_ALERT_WINDOW")
+    private val APPOPS = listOf("RUN_IN_BACKGROUND", "ACTIVATE_VPN", "SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS")
     val clientPackages = listOf("com.shihab.diplay", "com.shihab.diplay.hudtest")
 
     fun restore(context: Context) {

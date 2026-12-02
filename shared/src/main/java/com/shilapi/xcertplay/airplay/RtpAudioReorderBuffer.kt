@@ -10,7 +10,7 @@ package com.shilapi.xcertplay.airplay
  *
  * Design guarantees:
  * - Always drains expired gaps BEFORE accepting a newly arrived packet so late predecessors arriving
- *   after [holdTimeoutNs] (default 120 ms) are dropped instead of being replayed past deadline.
+ *   after [holdTimeoutNs] (default 250 ms) are dropped instead of being replayed past deadline.
  * - Zero added latency for in-order packets (`seq == expectedSeq` emits immediately).
  * - Duplicate / already-emitted sequence numbers are dropped silently instead of replaying audio.
  * - Any single jump beyond [maxSpan] (including `maxSpan < delta <= maxJump` and far jumps) requires
@@ -74,7 +74,7 @@ internal class RtpAudioReorderBuffer(
             return
         }
 
-        // Enforce 120 ms hold deadline BEFORE evaluating the newly arrived packet so an overdue
+        // Enforce the hold deadline BEFORE evaluating the newly arrived packet so an overdue
         // predecessor cannot bypass expiration and replay past deadline.
         drainExpired(nowNs, emit)
         expireStaleResyncCandidate(nowNs)
@@ -235,7 +235,7 @@ internal class RtpAudioReorderBuffer(
     }
 
     companion object {
-        const val DEFAULT_HOLD_TIMEOUT_NS = 120_000_000L // 120 ms — well inside 300–1000 ms music buffer
+        const val DEFAULT_HOLD_TIMEOUT_NS = 250_000_000L // Covers ~200 ms Wi-Fi reordering in the music stream.
         const val DEFAULT_MAX_SPAN = 32
         const val DEFAULT_MAX_JUMP = 256
         const val DEFAULT_RESYNC_CANDIDATE_TTL_NS = 500_000_000L

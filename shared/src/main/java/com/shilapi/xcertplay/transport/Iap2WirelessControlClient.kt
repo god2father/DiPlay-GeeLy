@@ -5,6 +5,7 @@ import com.shilapi.xcertplay.iap2.message.Iap2WirelessMessages
 import com.shilapi.xcertplay.iap2.message.Iap2WirelessSessionParameters
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
+import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
 import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
 import kotlin.math.min
 
@@ -179,14 +180,8 @@ class Iap2WirelessControlClient(
 
                     DEVICE_TRANSPORT_IDENTIFIER_NOTIFICATION -> {
                         transportNotificationSeen = true
-                        val identifiers = Iap2WirelessMessages.deviceTransportIdentifier(incoming)
                         stage = later(stage, Iap2WirelessControlStage.TRANSPORT_NOTIFIED)
-                        onProgress(
-                            "iap2 rx=0x4e0e device-transport-identifier " +
-                                "bluetooth=${identifiers.bluetoothMac ?: "none"} " +
-                                "usb=${identifiers.usbTransportIdentifier ?: "none"}; " +
-                                "resending 0x5703",
-                        )
+                        onProgress(deviceTransportIdentifierDiagnostic(incoming))
                         if (
                             postTransportWiFiConfigurationsSent >=
                             MAX_POST_TRANSPORT_WIFI_CONFIGURATION_SENDS
@@ -251,6 +246,18 @@ class Iap2WirelessControlClient(
                 "themeAssets=${value.themeAssets?.available ?: "unknown"}"
         } catch (error: Exception) {
             "iap2 availability decode=failed failureClass=${error.javaClass.simpleName}"
+        }
+
+        /** Transport notification still triggers 0x5703 when optional identifiers are malformed. */
+        internal fun deviceTransportIdentifierDiagnostic(frame: Iap2Frame): String {
+            val prefix = "iap2 rx=0x4e0e device-transport-identifier"
+            return try {
+                val identifiers = Iap2WirelessMessages.deviceTransportIdentifier(frame)
+                "$prefix bluetoothPresent=${identifiers.bluetoothMac != null} " +
+                    "usbPresent=${identifiers.usbTransportIdentifier != null}"
+            } catch (error: Iap2ProtocolException) {
+                "$prefix decode=failed failureClass=${error.javaClass.simpleName}"
+            }
         }
 
         /** Optional AP hint is independent of the AirPlay receiver identity. */

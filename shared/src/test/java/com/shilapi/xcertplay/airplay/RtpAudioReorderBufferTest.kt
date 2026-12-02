@@ -195,14 +195,14 @@ class RtpAudioReorderBufferTest {
 
     @Test
     fun `nextDeadlineNs tracks exact earliest hold deadline`() {
-        val buf = RtpAudioReorderBuffer(holdTimeoutNs = 120_000_000L)
+        val buf = RtpAudioReorderBuffer()
         val emit: (ByteArray, Int) -> Unit = { _, _ -> }
 
         buf.push(10, dummy(10), 10, 1_000_000L, emit)
         assertEquals(null, buf.nextDeadlineNs())
 
         buf.push(12, dummy(12), 12, 50_000_000L, emit)
-        assertEquals(170_000_000L, buf.nextDeadlineNs())
+        assertEquals(300_000_000L, buf.nextDeadlineNs())
 
         buf.push(11, dummy(11), 11, 60_000_000L, emit)
         assertEquals(null, buf.nextDeadlineNs())
@@ -210,17 +210,34 @@ class RtpAudioReorderBufferTest {
 
     @Test
     fun `overdue predecessor arriving after holdTimeoutNs is dropped instead of replayed`() {
-        val buf = RtpAudioReorderBuffer(holdTimeoutNs = 120_000_000L)
+        val buf = RtpAudioReorderBuffer()
         val emitted = mutableListOf<Int>()
         val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
 
         buf.push(10, dummy(10), 10, 0L, emit)
         buf.push(12, dummy(12), 12, 1_000_000L, emit)
-        // Packet 11 arrives at 122 ms (past 121 ms deadline of packet 12): 12 must flush first and 11 dropped.
-        buf.push(11, dummy(11), 11, 122_000_000L, emit)
+        buf.drainExpired(250_999_999L, emit)
+        assertEquals(listOf(10), emitted)
+        buf.push(11, dummy(11), 11, 251_000_000L, emit)
         assertEquals(listOf(10, 12), emitted)
         assertEquals(1L, buf.gapFlushes)
         assertEquals(1L, buf.duplicatesDropped)
+        assertFalse(buf.hasPending())
+    }
+
+    @Test
+    fun `ten successors held across 200 ms are emitted in order`() {
+        val buf = RtpAudioReorderBuffer()
+        val emitted = mutableListOf<Int>()
+        val emit: (ByteArray, Int) -> Unit = { _, sample -> emitted += sample }
+
+        buf.push(100, dummy(100), 100, 0L, emit)
+        for (seq in 102..111) buf.push(seq, dummy(seq), seq, (seq - 101) * 20_000_000L, emit)
+        buf.drainExpired(220_000_000L, emit)
+        assertEquals(listOf(100), emitted)
+        buf.push(101, dummy(101), 101, 220_000_000L, emit)
+        assertEquals((100..111).toList(), emitted)
+        assertEquals(0L, buf.gapFlushes)
         assertFalse(buf.hasPending())
     }
 

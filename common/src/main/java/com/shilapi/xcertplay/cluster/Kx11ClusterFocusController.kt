@@ -8,6 +8,7 @@ import android.content.ServiceConnection
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -17,6 +18,7 @@ import com.shilapi.xcertplay.ClusterMapPresentation
 import com.shilapi.xcertplay.Kx11ClusterDisplay
 import com.shilapi.xcertplay.hud.Kx11DimMenuController
 import java.io.File
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Modifier
 import java.lang.reflect.Proxy
 import java.text.SimpleDateFormat
@@ -26,6 +28,60 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+private const val OFFICIAL_DIM_INTERACTION = "com.ecarx.xui.adaptapi.diminteraction.DimInteraction"
+private const val DIM_DISPLAY_MODE_KEY = "EXT_KEY_DIM_DISPLAY_MODE"
+private const val ACTION_DIM_DISPLAY_FULL = 0x23
+private const val ACTION_DIM_DISPLAY_OFF = 0x21
+private const val MENU_TAB_NAVIGATION = 2
+private const val MENU_TAB_MENU_CLOSE = 5
+
+internal fun createOfficialDimInteraction(app: Context, classLoader: ClassLoader = app.classLoader): Any =
+    checkNotNull(Class.forName(OFFICIAL_DIM_INTERACTION, true, classLoader)
+        .getMethod("create", Context::class.java).invoke(null, app)) { "DimInteraction.create returned null" }
+
+internal fun runOfficialClusterSwitch(
+    dim: Any,
+    restore: Boolean,
+    canWrite: () -> Boolean = { true },
+): String = buildString {
+    fun report(step: String, action: () -> String) {
+        try {
+            appendLine("$step -> ${action()}")
+        } catch (error: Exception) {
+            val cause = (error as? InvocationTargetException)?.targetException ?: error
+            appendLine("$step -> ERROR: ${cause.javaClass.simpleName}")
+        } catch (error: LinkageError) {
+            appendLine("$step -> ERROR: ${error.javaClass.simpleName}")
+        }
+    }
+    if (!restore) {
+        report("getShowPresentationOption()") {
+            (dim.javaClass.getMethod("getShowPresentationOption").invoke(dim) as Int).toString()
+        }
+    }
+    val mode = if (restore) ACTION_DIM_DISPLAY_OFF else ACTION_DIM_DISPLAY_FULL
+    report("updateExtensionInfo($DIM_DISPLAY_MODE_KEY=0x${mode.toString(16)})") {
+        if (!canWrite()) return@report "SKIP: lab session inactive"
+        val getter = dim.javaClass.getMethod("getNaviInteraction")
+        val navi = getter.invoke(dim) ?: return@report "UNAVAILABLE"
+        val update = getter.returnType.getMethod("updateExtensionInfo", Bundle::class.java)
+        val info = Bundle().apply { putInt(DIM_DISPLAY_MODE_KEY, mode) }
+        if (!canWrite()) return@report "SKIP: lab session inactive"
+        val result = update.invoke(navi, info)
+        if (result == null) "OK" else "returned $result"
+    }
+    val tab = if (restore) MENU_TAB_MENU_CLOSE else MENU_TAB_NAVIGATION
+    report("requestDimSwitchTabWindow($tab)") {
+        if (!canWrite()) return@report "SKIP: lab session inactive"
+        val getter = dim.javaClass.getMethod("getDimMenuInteraction")
+        val menu = getter.invoke(dim) ?: return@report "UNAVAILABLE"
+        val switchTab = getter.returnType.getMethod("requestDimSwitchTabWindow", Int::class.javaPrimitiveType)
+        if (!canWrite()) return@report "SKIP: lab session inactive"
+        val result = switchTab.invoke(menu, tab)
+        if (result == null) "OK" else "returned $result"
+    }
+}.trimEnd()
 
 /**
  * AAOS 11 Instrument Cluster focus & launch controller for 2025 Geely Xingyue L (KX11_A2).
@@ -68,6 +124,10 @@ internal object Kx11ClusterFocusController {
     private val sessionSeq = AtomicLong(0L)
     private val passiveMonitorGen = AtomicLong(0L)
     @Volatile private var activeLabSessionToken = 0L
+    // Accessed only on ioWorker. Keep the same SDK instance for the paired restore.
+    private var officialSwitchApiProbed = false
+    private var officialSwitchSessionToken = 0L
+    private var officialDim: Any? = null
 
     private var carInstance: Any? = null
     private var focusManager: Any? = null
@@ -431,6 +491,7 @@ internal object Kx11ClusterFocusController {
         context: Context,
         sessionToken: Long = 0L,
         onComplete: ((String) -> Unit)? = null,
+        forceOfficialRestore: Boolean = false,
     ): String {
         val allowed = synchronized(tokenLock) {
             sessionToken == 0L || activeLabSessionToken == sessionToken
@@ -440,13 +501,48 @@ internal object Kx11ClusterFocusController {
             onComplete?.let { runCatching { it(skip) } }
             return skip
         }
-        return dispatchRestoreWindowFirstAsync(context.applicationContext, expectedToken = sessionToken, onComplete = onComplete)
+        return dispatchRestoreWindowFirstAsync(context.applicationContext, expectedToken = sessionToken,
+            onComplete = onComplete, forceOfficialRestore = forceOfficialRestore)
+    }
+
+    fun probeOfficialClusterSwitchApis(context: Context, sessionToken: Long, onResult: (String) -> Unit) =
+        probeOfficialClusterSwitchApis(context, sessionToken, { createOfficialDimInteraction(it) }, onResult)
+
+    internal fun probeOfficialClusterSwitchApis(
+        context: Context,
+        sessionToken: Long,
+        createDim: (Context) -> Any,
+        onResult: (String) -> Unit,
+    ) {
+        val app = context.applicationContext
+        ioWorker.execute {
+            val result = when {
+                !Kx11ClusterDisplay.supported() -> "SKIP: current model is not KX11_A2"
+                !isLabSessionActive(sessionToken) -> "SKIP: lab session inactive"
+                else -> officialSwitchReport {
+                    val dim = officialDim ?: createDim(app)
+                    officialDim = dim
+                    officialSwitchApiProbed = true
+                    officialSwitchSessionToken = sessionToken
+                    runOfficialClusterSwitch(dim, restore = false) { isLabSessionActive(sessionToken) }
+                }
+            }
+            val report = "[Test 3D]\n$result"
+            appendProbeLog(app, report)
+            mainHandler.post { if (isLabSessionActive(sessionToken)) onResult(report) }
+        }
+    }
+
+    private fun officialSwitchReport(action: () -> String): String = runCatching(action).getOrElse {
+        val cause = (it as? InvocationTargetException)?.targetException ?: it
+        "ERROR: ${cause.javaClass.simpleName}"
     }
 
     private fun dispatchRestoreWindowFirstAsync(
         app: Context,
         expectedToken: Long,
         onComplete: ((String) -> Unit)?,
+        forceOfficialRestore: Boolean = false,
     ): String {
         // Step 1 (immediate, zero-blocking): dismiss Display 4 ClusterActivity window first.
         val dismissedActivity = if (expectedToken == 0L) {
@@ -459,8 +555,21 @@ internal object Kx11ClusterFocusController {
             val focusReleased = abandonNavigationFocusOnWorker(app, expectedToken)
             val dimRestore = Kx11DimMenuController.cancelProbeAndRestore(app)
             Kx11DimMenuController.clearSafetyYieldIfIdleQueued()
+            val probedBySession = officialSwitchApiProbed &&
+                (expectedToken == 0L || officialSwitchSessionToken == expectedToken)
+            val forcedBySession = forceOfficialRestore && (expectedToken == 0L || isLabSessionActive(expectedToken))
+            val restoreOfficial = Kx11ClusterDisplay.supported() && (probedBySession || forcedBySession)
+            val officialReport = if (restoreOfficial) {
+                val result = officialSwitchReport {
+                    runOfficialClusterSwitch(officialDim ?: createOfficialDimInteraction(app), restore = true)
+                }
+                officialSwitchApiProbed = false
+                officialSwitchSessionToken = 0L
+                officialDim = null
+                "\n[Reset Test 3D]\n$result"
+            } else ""
             val msg = "[Reset] dismissedActivity=$dismissedActivity focusReleased=$focusReleased " +
-                "dimProbeCancelled=${dimRestore.cancelledProbe} dimRestored=${dimRestore.restoreSucceeded}"
+                "dimProbeCancelled=${dimRestore.cancelledProbe} dimRestored=${dimRestore.restoreSucceeded}$officialReport"
             appendProbeLog(app, msg)
             onComplete?.let { runCatching { it(msg) } }
         }

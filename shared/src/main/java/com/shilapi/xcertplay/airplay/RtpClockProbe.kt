@@ -23,8 +23,15 @@ internal class RtpClockProbe(private val windowNs: Long = 2_000_000_000L) {
         }
         val elapsedNs = nowNs - firstNs
         if (elapsedNs < windowNs) return null
-        done = true
         val ticks = (unsigned - firstSample) and 0xffff_ffffL
-        return Math.round(ticks * 1_000_000_000.0 / elapsedNs).toInt()
+        val rate = Math.round(ticks * 1_000_000_000.0 / elapsedNs)
+        if (rate > 384_000L) {
+            // A late packet or sender reset can look like a huge unsigned timestamp advance.
+            firstSample = unsigned
+            firstNs = nowNs
+            return null
+        }
+        done = true
+        return rate.toInt()
     }
 }

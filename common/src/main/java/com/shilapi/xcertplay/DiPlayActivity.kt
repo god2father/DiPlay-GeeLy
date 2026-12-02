@@ -69,6 +69,9 @@ import com.shilapi.xcertplay.telecom.PhoneAudioRoute
 import com.shilapi.xcertplay.hud.BydVehicleField
 import com.shilapi.xcertplay.hud.BydVehicleFieldStore
 import com.shilapi.xcertplay.hud.BydVehicleProbeOutcome
+import com.shilapi.xcertplay.hud.Kx11DimSettings
+import com.shilapi.xcertplay.hud.Kx11HudMapGravity
+import com.shilapi.xcertplay.hud.Kx11HudMode
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.media.AmbientColorMode
 import com.shilapi.xcertplay.media.AmbientColorSpeed
@@ -7025,9 +7028,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
 
     // [announcesReconnect] labels a choice whose [save] reconnects by itself.
     private fun choice(parent: LinearLayout, title: String, options: List<String>, current: Int, reconnects: Boolean = true,
-        announcesReconnect: Boolean = reconnects, enabled: Boolean = true, save: (Int) -> Unit) {
+        announcesReconnect: Boolean = reconnects, enabled: Boolean = true, wrapLabel: Boolean = false, save: (Int) -> Unit) {
         var selection = current
-        val button = button("$title · ${options[selection]}", false) {}.apply { isEnabled = enabled }
+        val button = button("$title · ${options[selection]}", false) {}.apply {
+            isEnabled = enabled
+            if (wrapLabel) minHeight = dp(60)
+        }
         button.setOnClickListener {
             var pendingSelection = selection
             appDialogBuilder().setTitle(title)
@@ -7043,7 +7049,8 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                     }
                 }.setNegativeButton(getString(R.string.cancel), null).show()
         }
-        parent.addView(button, matchButton(0, 60)); parent.addView(space(12))
+        val params = if (wrapLabel) LinearLayout.LayoutParams(-1, -2) else matchButton(0, 60)
+        parent.addView(button, params); parent.addView(space(12))
     }
     private fun card() = column().apply { background = rounded(SURFACE, BORDER); setPadding(dp(24), dp(24), dp(24), dp(24)) }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(-1, -2) }
@@ -7444,35 +7451,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private fun kx11HubPage(content: LinearLayout) {
         settingsPageTitle(content, getString(R.string.kx11_hub_title), getString(R.string.kx11_hub_summary))
         section(content, getString(R.string.kx11_hub_section_title), R.drawable.ic_dp_dashboard) { card ->
-            toggle(
-                card,
-                getString(R.string.kx11_dim_navi_hud_title),
-                getString(R.string.kx11_dim_navi_hud_description),
-                com.shilapi.xcertplay.hud.Kx11DimSettings.naviHudEnabled(this),
-            ) { enabled ->
-                com.shilapi.xcertplay.hud.Kx11DimSettings.setNaviHudEnabled(this, enabled)
-                com.shilapi.xcertplay.hud.Kx11DimNaviBridge.settingChanged(this, enabled)
+            val hudMode = Kx11DimSettings.hudMode(this)
+            kx11HudControls(card, hudMode)
+            if (hudMode == Kx11HudMode.OEM_DIM) {
+                kx11TrafficLightProbeControls(card)
             }
-            val probeRunning = com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()
-            val probeRemaining = com.shilapi.xcertplay.hud.Kx11DimNaviBridge.trafficLightProbeRemainingSeconds()
-            val probeBtn = button(kx11TrafficLightProbeLabel(probeRunning, probeRemaining), false) {
-                if (com.shilapi.xcertplay.hud.Kx11DimNaviBridge.isTrafficLightProbeRunning()) {
-                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.cancelTrafficLightProbe()
-                } else {
-                    com.shilapi.xcertplay.hud.Kx11DimNaviBridge.probeTrafficLightCountdown(
-                        context = this,
-                        onStateChanged = kx11TrafficLightListener,
-                    )
-                }
-            }
-            kx11TrafficLightProbeButton = probeBtn
-            com.shilapi.xcertplay.hud.Kx11DimNaviBridge.setTrafficLightProbeListener(kx11TrafficLightListener)
-            card.addView(probeBtn, matchButton(12, 56))
-            card.addView(
-                label(getString(R.string.kx11_traffic_light_probe_description), 14, MUTED).apply {
-                    setPadding(0, dp(4), 0, dp(12))
-                },
-            )
             toggle(
                 card,
                 getString(R.string.kx11_dim_cluster_media_title),
@@ -7560,6 +7543,70 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         }
     }
 
+    private fun kx11HudControls(card: LinearLayout, mode: Kx11HudMode) {
+        val modes = Kx11HudMode.entries
+        choice(card, getString(R.string.kx11_hud_mode_title), modes.map {
+            getString(when (it) {
+                Kx11HudMode.OFF -> R.string.kx11_hud_mode_off
+                Kx11HudMode.OEM_DIM -> R.string.kx11_hud_mode_oem
+                Kx11HudMode.MAP_OVERLAY -> R.string.kx11_hud_mode_map
+            })
+        }, mode.ordinal, reconnects = false, wrapLabel = true) { index ->
+            val next = modes[index]
+            Kx11HudMapOverlay.applyMode(this, next)
+            if (next == Kx11HudMode.MAP_OVERLAY || mode == Kx11HudMode.MAP_OVERLAY) markReconnectNeeded()
+            render()
+        }
+        card.addView(choiceNote(getString(R.string.kx11_hud_mode_description)))
+        if (mode != Kx11HudMode.MAP_OVERLAY) return
+
+        val displays = Kx11DimSettings.hudMapDisplayIds
+        choice(card, getString(R.string.kx11_hud_display_title),
+            listOf(getString(R.string.kx11_hud_display_3), getString(R.string.kx11_hud_display_1)),
+            displays.indexOf(Kx11DimSettings.hudMapDisplayId(this)), reconnects = false, wrapLabel = true) { index ->
+            Kx11DimSettings.setHudMapDisplayId(this, displays[index])
+            Kx11HudMapOverlay.applyMode(this, mode)
+            markReconnectNeeded()
+        }
+        val scales = Kx11DimSettings.hudMapScalePercents
+        choice(card, getString(R.string.kx11_hud_scale_title),
+            scales.map { getString(R.string.kx11_hud_scale_value, it) },
+            scales.indexOf(Kx11DimSettings.hudMapScalePercent(this)), reconnects = false, wrapLabel = true) { index ->
+            Kx11DimSettings.setHudMapScalePercent(this, scales[index])
+        }
+        val positions = Kx11HudMapGravity.entries
+        choice(card, getString(R.string.kx11_hud_position_title), positions.map {
+            getString(when (it) {
+                Kx11HudMapGravity.CENTER -> R.string.kx11_hud_position_center
+                Kx11HudMapGravity.LEFT -> R.string.kx11_hud_position_left
+                Kx11HudMapGravity.RIGHT -> R.string.kx11_hud_position_right
+                Kx11HudMapGravity.BOTTOM -> R.string.kx11_hud_position_bottom
+            })
+        }, Kx11DimSettings.hudMapGravity(this).ordinal, reconnects = false, wrapLabel = true) { index ->
+            Kx11DimSettings.setHudMapGravity(this, positions[index])
+        }
+        toggle(card, getString(R.string.kx11_hud_telemetry_title), getString(R.string.kx11_hud_telemetry_description),
+            Kx11DimSettings.hudOverlayTelemetryEnabled(this)) { enabled ->
+            Kx11DimSettings.setHudOverlayTelemetryEnabled(this, enabled)
+        }
+    }
+
+    private fun kx11TrafficLightProbeControls(card: LinearLayout) {
+        val bridge = com.shilapi.xcertplay.hud.Kx11DimNaviBridge
+        val probeBtn = button(kx11TrafficLightProbeLabel(
+            bridge.isTrafficLightProbeRunning(), bridge.trafficLightProbeRemainingSeconds(),
+        ), false) {
+            if (bridge.isTrafficLightProbeRunning()) bridge.cancelTrafficLightProbe()
+            else bridge.probeTrafficLightCountdown(this, onStateChanged = kx11TrafficLightListener)
+        }
+        kx11TrafficLightProbeButton = probeBtn
+        bridge.setTrafficLightProbeListener(kx11TrafficLightListener)
+        card.addView(probeBtn, matchButton(12, 56))
+        card.addView(label(getString(R.string.kx11_traffic_light_probe_description), 14, MUTED).apply {
+            setPadding(0, dp(4), 0, dp(12))
+        })
+    }
+
     private fun kx11TrafficLightProbeLabel(running: Boolean, remaining: Int): String = when {
         !running -> getString(R.string.kx11_traffic_light_probe_btn)
         remaining > 0 -> getString(R.string.kx11_traffic_light_probe_running, remaining)
@@ -7612,6 +7659,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             )
             appendResult(res)
         }, matchButton(8, 52))
+        body.addView(button(getString(R.string.kx11_cluster_lab_official_switch_btn), false) {
+            com.shilapi.xcertplay.cluster.Kx11ClusterFocusController.probeOfficialClusterSwitchApis(
+                this, labSessionToken, ::appendResult,
+            )
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(SETTINGS_BLOCK_GAP_DP) })
         body.addView(button(getString(R.string.kx11_cluster_lab_telemetry_btn), false) {
             appendResult(getString(R.string.kx11_cluster_lab_telemetry_running))
             Kx11TelemetryDiagnostics.runFullProbe(this) { report ->
@@ -7627,6 +7679,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 context = this,
                 sessionToken = labSessionToken,
                 onComplete = { finalStatus -> appendResult(finalStatus) },
+                forceOfficialRestore = true,
             )
             appendResult(res)
         }, matchButton(8, 52))

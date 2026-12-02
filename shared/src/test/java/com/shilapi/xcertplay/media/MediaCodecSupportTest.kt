@@ -8,6 +8,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
 
 class MediaCodecSupportTest {
+    @Test fun adtsRejectsAccessUnitsExceedingTheThirteenBitFrameLength() {
+        val maxPayload = ByteArray(0x1fff - 7) { 42 }
+        val frame = MediaCodecSupport.adtsFrame(maxPayload, 48_000, 2)
+        assertEquals(0x1fff, frame.size)
+        assertEquals(0x1fff, ((frame[3].toInt() and 3) shl 11) or
+            ((frame[4].toInt() and 255) shl 3) or ((frame[5].toInt() and 255) shr 5))
+        assertArrayEquals(maxPayload, frame.copyOfRange(7, frame.size))
+        assertTrue(MediaCodecSupport.adtsFrame(maxPayload + byteArrayOf(42), 48_000, 2).isEmpty())
+    }
+
     @Test fun truncatedAccessUnitIsRejectedInsteadOfSubmittingItsValidPrefix() {
         assertEquals(0, MediaCodecSupport.toAnnexB(byteArrayOf(0, 0, 0, 2, 0x41, 1, 0, 0, 0, 9, 0x41)).size)
         assertEquals(0, MediaCodecSupport.toAnnexB(byteArrayOf(0, 0, 0, 2, 0x41, 1, 0)).size)

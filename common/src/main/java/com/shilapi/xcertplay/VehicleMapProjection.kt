@@ -19,6 +19,8 @@ import com.shilapi.xcertplay.airplay.AirPlayInsets
 import com.shilapi.xcertplay.airplay.CarPlayClusterDisplay
 import com.shilapi.xcertplay.glance.CarPlayGlance
 import com.shilapi.xcertplay.host.R
+import com.shilapi.xcertplay.hud.Kx11DimSettings
+import com.shilapi.xcertplay.hud.Kx11HudMapGravity
 import com.shilapi.xcertplay.media.AndroidMediaSink
 import com.shilapi.xcertplay.orchestration.CarPlayController
 import com.shilapi.xcertplay.vehicleprobe.VehicleProjectionClient
@@ -26,7 +28,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal data class VehicleMapPlan(val screen: GeelyHudDisplay, val width: Int, val height: Int,
-    val visibleHeight: Int, val vehicleMode: Boolean, val automaticCanvas: Boolean = false) {
+    val visibleHeight: Int, val vehicleMode: Boolean, val automaticCanvas: Boolean = false,
+    val kx11Hud: Boolean = false) {
     fun config() = AirPlayDisplayConfig(width, height, fps = 30, primaryInputDevice = 0,
         viewArea = AirPlayInsets(bottom = height - visibleHeight),
         safeArea = AirPlayInsets(top = visibleHeight * 8 / 100, bottom = height - visibleHeight + visibleHeight * 8 / 100,
@@ -62,8 +65,9 @@ internal object VehicleMapSettings {
     }
     fun plan(context: Context): VehicleMapPlan? {
         if (!enabled(context)) return null
-        val screen = screen(context) ?: return null
-        val values = geometry(context)
+        val hud = Kx11HudMapOverlay.active(context)
+        val screen = (if (hud) Kx11HudMapOverlay.targetScreen(context) else screen(context)) ?: return null
+        val values = if (hud) listOf(0, 0, 0) else geometry(context)
         val automatic = values[0] == 0 && values[1] == 0
         val scale = if (automatic) min(1.0, 4096.0 / maxOf(screen.width, screen.height).coerceAtLeast(1)) else 1.0
         val w = values[0].takeIf { it > 0 } ?: ((screen.width * scale).toInt() and -2)
@@ -71,7 +75,7 @@ internal object VehicleMapSettings {
         if (automatic && values[2] > screen.height) return null
         val visible = if (values[2] == 0) h else if (automatic) (values[2] * scale).toInt().coerceAtMost(h) else values[2]
         if (w !in 64..4096 || h !in 64..4096 || visible !in 64..h) return null
-        return VehicleMapPlan(screen, w, h, visible, vehicleMode(context), automatic)
+        return VehicleMapPlan(screen, w, h, visible, !hud && vehicleMode(context), automatic, hud)
     }
 }
 
@@ -86,6 +90,8 @@ internal object VehicleMapProjection {
     private var manager: WindowManager? = null
     private var root: FrameLayout? = null
     private var texture: ClusterVideoTexture? = null
+    private var hudViewport: FrameLayout? = null
+    private var hudTelemetry: Kx11HudTelemetryBarView? = null
     private var surface: Surface? = null
     private var phone: Any? = null
     private var command = 0L
@@ -96,6 +102,7 @@ internal object VehicleMapProjection {
     private var hidden = false
     private var suppressed = false
     private var routeSeen = false
+    private var hudStopSent = false
     private var stage = "IDLE"
     @Volatile private var outputVisible = false
     @Volatile private var zoomAllowed = false
@@ -108,6 +115,8 @@ internal object VehicleMapProjection {
     fun attach(context: Context, next: CarPlayController, renderer: AndroidMediaSink, selection: VehicleMapPlan?) {
         if (selection == null) return
         main.post {
+            if (selection.kx11Hud && !hudPlanCurrent(context, selection)) return@post
+            if (!selection.kx11Hud && Kx11HudMapOverlay.active(context)) return@post
             if (controller === next) return@post
             closeNow()
             app = context.applicationContext; controller = next; sink = renderer; plan = selection
@@ -118,7 +127,17 @@ internal object VehicleMapProjection {
     fun owns(expected: CarPlayController?) = expected != null && controller === expected
     fun mapVisible() = outputVisible
     fun menuAllowsZoom(): Boolean = zoomAllowed
-    fun close(expected: CarPlayController?) = main.post { if (expected == null || controller === expected) closeNow() }
+    fun close(expected: CarPlayController?) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post { close(expected) }
+        } else if (expected == null || controller === expected) {
+            closeNow()
+        }
+    }
+
+    private fun hudPlanCurrent(context: Context, selection: VehicleMapPlan) =
+        VehicleMapSettings.enabled(context) && Kx11HudMapOverlay.active(context) &&
+            Kx11DimSettings.hudMapDisplayId(context) == selection.screen.id
 
     fun flyNavigation(): Int {
         if (controller?.clusterProjectionSessionToken() == null) return R.string.vehicle_map_reconnect
@@ -131,12 +150,15 @@ internal object VehicleMapProjection {
         val context = app ?: return
         val current = controller ?: return
         val selection = plan ?: return
+        if (selection.kx11Hud && !hudPlanCurrent(context, selection)) { closeNow(); return }
         val route = CarPlayGlance.snapshot().maneuverType != null
         if (routeSeen && !route) { suppressed = false; hidden = false; manual = false }
         routeSeen = route
         val nextPhone = current.clusterProjectionSessionToken()
         if (phone != nextPhone) {
-            hide(); phone = nextPhone; manual = false; hidden = false; suppressed = false
+            hudStopSent = false
+            hide()
+            phone = nextPhone; manual = false; hidden = false; suppressed = false
         }
         // carlito | Re-read the logical target size; an OEM can resize a display without replacing its ID.
         val screen = GeelyHudProjection.availableDisplays(context).firstOrNull {
@@ -155,6 +177,7 @@ internal object VehicleMapProjection {
         if (root == null && !createWindow(context, display!!, screen!!, selection)) { stage = "WINDOW_REJECTED"; return }
         if (!requested && surface?.isValid == true) {
             requested = true; delivered = false; firstFrame = false
+            hudStopSent = false
             val generation = ++command
             commandAt = SystemClock.elapsedRealtime()
             stage = "WAITING_COMMAND"
@@ -170,6 +193,7 @@ internal object VehicleMapProjection {
         val ready = delivered && firstFrame && (!selection.vehicleMode || status?.getBoolean("ready") == true)
         outputVisible = ready
         texture?.alpha = if (ready) 1f else 0f
+        if (selection.kx11Hud) updateHudWindow(context, screen!!, selection, ready)
         current.setDashboardMapOutputVisible(ready)
         zoomAllowed = ready && (!selection.vehicleMode || status?.getBoolean("menuAllowsZoom") == true)
         if (ready) stage = "ACTIVE"
@@ -183,7 +207,9 @@ internal object VehicleMapProjection {
     private fun createWindow(context: Context, display: Display, screen: GeelyHudDisplay, selection: VehicleMapPlan): Boolean {
         val displayContext = context.createDisplayContext(display)
         val wm = displayContext.getSystemService(WindowManager::class.java) ?: return false
-        val container = FrameLayout(displayContext).apply { setBackgroundColor(Color.TRANSPARENT) }
+        val container = FrameLayout(displayContext).apply {
+            setBackgroundColor(if (selection.kx11Hud) Color.BLACK else Color.TRANSPARENT)
+        }
         val viewport = FrameLayout(displayContext).apply { clipChildren = true; clipToPadding = true }
         // carlito | Fit both axes with one scale: full-height automatic output fills a matching
         // screen, while a manual crop never stretches or spills beyond a narrower display.
@@ -197,10 +223,21 @@ internal object VehicleMapProjection {
             surface?.let { old -> sink?.clearSurface(111, old) }
             surface = next
             if (next != null) sink?.setSurface(111, next)
-            else { firstFrame = false; outputVisible = false; controller?.setDashboardMapOutputVisible(false) }
+            else {
+                firstFrame = false; outputVisible = false
+                hudTelemetry?.setOutputVisible(false)
+                controller?.setDashboardMapOutputVisible(false)
+            }
         }.apply { alpha = 0f }
         viewport.addView(video, FrameLayout.LayoutParams(viewportWidth, scaledHeight))
         container.addView(viewport, FrameLayout.LayoutParams(viewportWidth, visibleHeight, Gravity.CENTER))
+        if (selection.kx11Hud) {
+            hudViewport = viewport
+            hudTelemetry = Kx11HudTelemetryBarView(displayContext).also {
+                container.addView(it, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT))
+            }
+        }
         val params = WindowManager.LayoutParams(screen.width, screen.height,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -209,8 +246,38 @@ internal object VehicleMapProjection {
         }
         return try {
             manager = wm; root = container; texture = video; attachedScreen = screen
+            if (selection.kx11Hud) updateHudWindow(context, screen, selection, ready = false)
             wm.addView(container, params); true
         } catch (_: RuntimeException) { destroyWindow(); false }
+    }
+
+    private fun updateHudWindow(context: Context, screen: GeelyHudDisplay, selection: VehicleMapPlan, ready: Boolean) {
+        val preset = Kx11DimSettings.hudMapGravity(context)
+        val layout = computeHudMapLayout(screen.width, screen.height, Kx11DimSettings.hudMapScalePercent(context), preset)
+        val scale = min(layout.width.toDouble() / selection.width, layout.height.toDouble() / selection.height)
+        val width = (selection.width * scale).roundToInt().coerceAtLeast(1)
+        val height = (selection.height * scale).roundToInt().coerceAtLeast(1)
+        hudViewport?.let { viewport ->
+            val params = viewport.layoutParams as FrameLayout.LayoutParams
+            if (params.width != width || params.height != height || params.gravity != layout.gravity) {
+                viewport.layoutParams = FrameLayout.LayoutParams(width, height, layout.gravity)
+                texture?.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT)
+            }
+        }
+        hudTelemetry?.let { bar ->
+            val alignment = Gravity.BOTTOM or when (preset) {
+                Kx11HudMapGravity.LEFT -> Gravity.RIGHT
+                Kx11HudMapGravity.RIGHT -> Gravity.LEFT
+                else -> Gravity.CENTER_HORIZONTAL
+            }
+            val params = bar.layoutParams as FrameLayout.LayoutParams
+            if (params.gravity != alignment) {
+                params.gravity = alignment
+                bar.layoutParams = params
+            }
+            bar.setOutputVisible(ready && Kx11DimSettings.hudOverlayTelemetryEnabled(context))
+        }
     }
 
     private fun hide() {
@@ -218,11 +285,20 @@ internal object VehicleMapProjection {
         controller?.setDashboardMapOutputVisible(false)
         val wasRequested = requested
         requested = false; delivered = false; firstFrame = false; command++
+        val hud = plan?.kx11Hud == true
+        if (hud) destroyWindow()
         bridge?.update(false, false)
-        if (wasRequested) controller?.setProjectionUiShown(this, false) {}
-        destroyWindow()
+        val current = controller
+        // An attached HUD stream can start drawing before our first showUI (for example with no route).
+        val hudNeedsStop = hud && !hudStopSent && current?.clusterProjectionSessionToken() != null
+        if (wasRequested || hudNeedsStop) {
+            hudStopSent = hud
+            current?.setProjectionUiShown(this, false) {}
+        }
+        if (!hud) destroyWindow()
     }
     private fun destroyWindow() {
+        hudTelemetry?.setOutputVisible(false); hudTelemetry = null; hudViewport = null
         texture?.close(); texture = null
         root?.let { runCatching { manager?.removeViewImmediate(it) } }; root = null; manager = null; attachedScreen = null
     }
@@ -231,7 +307,7 @@ internal object VehicleMapProjection {
         hide(); controller?.releaseProjectionUi(this)
         bridge?.close(); bridge = null
         controller = null; sink = null; app = null; plan = null; phone = null
-        manual = false; hidden = false; suppressed = false; routeSeen = false; stage = "IDLE"
+        manual = false; hidden = false; suppressed = false; routeSeen = false; hudStopSent = false; stage = "IDLE"
     }
     fun diagnostics() = "vehicleMap stage=$stage requested=$requested delivered=$delivered firstFrame=$firstFrame " +
         "visible=$outputVisible menuAllowsZoom=$zoomAllowed target=${plan?.screen?.id} bridge=${bridge?.status()?.getString("stage")}"

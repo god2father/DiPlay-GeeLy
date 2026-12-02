@@ -9,12 +9,15 @@ import android.content.pm.ResolveInfo
 import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.os.Binder
+import android.os.Bundle
 import android.os.Looper
 import android.view.Display
 import com.shilapi.xcertplay.airplay.CarPlayMediaButton
 import com.shilapi.xcertplay.cluster.Kx11ClusterFocusController
+import com.shilapi.xcertplay.cluster.runOfficialClusterSwitch
 import com.shilapi.xcertplay.hud.Kx11DimSettings
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -214,6 +217,77 @@ class Kx11Stage2IntegrationTest {
         )
     }
 
+    @Test
+    fun officialSwitchProbeAndResetUseOnlyTheDocumentedCallsInOrder() {
+        ShadowBuild.setModel("KX11_A2")
+        val dim = OfficialDimStub()
+        val token = Kx11ClusterFocusController.beginLabSession()
+        val restored = CountDownLatch(1)
+        var probeReport = ""
+        var restoreReport = ""
+        try {
+            Kx11ClusterFocusController.probeOfficialClusterSwitchApis(app, token, { dim }) { probeReport = it }
+            Kx11ClusterFocusController.restoreClusterDefaults(app, token, onComplete = {
+                restoreReport = it
+                restored.countDown()
+            })
+            assertTrue(restored.await(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("getShowPresentationOption", "updateExtensionInfo(35)", "requestDimSwitchTabWindow(2)",
+                "updateExtensionInfo(33)", "requestDimSwitchTabWindow(5)"), dim.calls)
+            assertFalse(dim.forbiddenCall)
+            assertTrue(probeReport.contains("getShowPresentationOption() -> 7"))
+            assertTrue(probeReport.contains("updateExtensionInfo(EXT_KEY_DIM_DISPLAY_MODE=0x23) -> OK"))
+            assertTrue(probeReport.contains("requestDimSwitchTabWindow(2) -> OK"))
+            assertTrue(restoreReport.contains("updateExtensionInfo(EXT_KEY_DIM_DISPLAY_MODE=0x21) -> OK"))
+            assertTrue(restoreReport.contains("requestDimSwitchTabWindow(5) -> OK"))
+        } finally {
+            Kx11ClusterFocusController.endLabSession(app, token)
+            ShadowBuild.reset()
+        }
+    }
+
+    @Test
+    fun officialSwitchReportsFailuresAndAttemptsTheOtherKnownCall() {
+        val dim = OfficialDimStub(failExtension = true)
+        val report = runOfficialClusterSwitch(dim, restore = false)
+        assertTrue(report.contains("updateExtensionInfo(EXT_KEY_DIM_DISPLAY_MODE=0x23) -> ERROR: IllegalStateException"))
+        assertTrue(report.contains("requestDimSwitchTabWindow(2) -> OK"))
+        assertFalse(dim.forbiddenCall)
+        dim.calls.clear()
+        val cancelled = runOfficialClusterSwitch(dim, restore = false) { false }
+        assertTrue(cancelled.contains("SKIP: lab session inactive"))
+        assertEquals(listOf("getShowPresentationOption"), dim.calls)
+    }
+
+    class OfficialDimStub(private val failExtension: Boolean = false) {
+        val calls = mutableListOf<String>()
+        var forbiddenCall = false
+
+        fun getShowPresentationOption(): Int {
+            calls += "getShowPresentationOption"
+            return 7
+        }
+
+        fun getNaviInteraction() = this
+        fun getDimMenuInteraction() = this
+
+        fun updateExtensionInfo(info: Bundle) {
+            assertEquals(setOf("EXT_KEY_DIM_DISPLAY_MODE"), info.keySet())
+            calls += "updateExtensionInfo(${info.getInt("EXT_KEY_DIM_DISPLAY_MODE")})"
+            check(!failExtension)
+        }
+
+        fun requestDimSwitchTabWindow(tab: Int) {
+            calls += "requestDimSwitchTabWindow($tab)"
+        }
+
+        @Suppress("UNUSED_PARAMETER")
+        fun setPresentationToDimSwitch(id: Int, pkg: String, action: String, enabled: Boolean) {
+            forbiddenCall = true
+        }
+    }
+
     class DimSdkStub {
         fun supportsMode(mode: Int, display: String): Boolean = mode == DIM_STATE && display.isNotEmpty()
 
@@ -350,6 +424,45 @@ class Kx11Stage2IntegrationTest {
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = false, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = true))
         assertFalse(CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(permanentFocusLost = true, ownsAudioFocus = false, hostResumed = false, carPlayPlaying = false))
+    }
+
+    @Test
+    fun oemMediaDetectionUsesExactPackageNames() {
+        for (pkg in listOf(
+            "com.netease.cloudmusic.iot", "com.netease.cloudmusic", "com.tencent.qqmusiccar",
+            "com.tencent.qqmusic", "com.kugou.android.auto", "com.kugou.android",
+            "cn.kuwo.kwmusiccar", "com.ximalaya.ting.android.car", "com.geely.multimedia",
+            "com.ecarx.multimedia", "com.ecarx.mediacenter", "com.autolink.music",
+            "com.autolink.radio", "com.geely.radio", "com.geely.btmusic", "com.ecarx.btmusic",
+        )) {
+            assertTrue(pkg, CarPlayMediaKeys.isOemMediaAppPackage(pkg))
+        }
+        for (pkg in listOf(
+            null, "", "com.geely.desktop", "com.android.systemui", "com.android.settings",
+            "com.autonavi.amapauto", "com.android.inputmethod.latin", "com.shihab.diplay",
+            "com.shihab.diplay.hudtest", "com.netease.cloudmusic.iot.other",
+        )) {
+            assertFalse(pkg, CarPlayMediaKeys.isOemMediaAppPackage(pkg))
+        }
+    }
+
+    @Test
+    fun pausedCarPlayYieldsKeysOnlyToForegroundOemMediaAndTakesThemBackOnResume() {
+        fun intercept(pkg: String, hostResumed: Boolean, playing: Boolean = false) =
+            CarPlayMediaKeys.shouldInterceptGeelyMediaKeys(
+                permanentFocusLost = false,
+                ownsAudioFocus = true,
+                hostResumed = hostResumed,
+                carPlayPlaying = playing,
+                oemMediaAppForeground = CarPlayMediaKeys.isOemMediaAppPackage(pkg),
+            )
+
+        assertTrue(intercept("com.geely.desktop", hostResumed = false))
+        assertTrue(intercept("com.shihab.diplay", hostResumed = false))
+        assertFalse(intercept("com.netease.cloudmusic.iot", hostResumed = false))
+        assertFalse(intercept("com.netease.cloudmusic.iot", hostResumed = false, playing = true))
+        assertTrue(intercept("com.autonavi.amapauto", hostResumed = false))
+        assertTrue(intercept("com.netease.cloudmusic.iot", hostResumed = true))
     }
 
     @Test

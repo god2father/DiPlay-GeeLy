@@ -85,6 +85,12 @@ jobs:
             --tests "com.shilapi.xcertplay.hud.Kx11DimMediaClientTest" \
             --tests "com.shilapi.xcertplay.hud.Kx11DimMenuControllerTest" \
             --tests "com.shilapi.xcertplay.airplay.RtpAudioReorderBufferTest" \
+            --tests "com.shilapi.xcertplay.media.Kx11SmoothPcmPacerTest" \
+            --tests "com.shilapi.xcertplay.airplay.BufferedAudio*Test" \
+            --tests "com.shilapi.xcertplay.airplay.BufferedMusicClockTrimTest" \
+            --tests "com.shilapi.xcertplay.airplay.CarPlayMediaEngineSessionProofTest" \
+            --tests "com.shilapi.xcertplay.media.AndroidMediaSinkVideoOutputTest" \
+            --tests "com.shilapi.xcertplay.orchestration.WirelessConnectionProofTest" \
             --tests "com.shilapi.xcertplay.media.MediaAudioBufferTest" \
             --tests "com.shilapi.xcertplay.media.NavigationPromptFocusTest" \
             --tests "com.shilapi.xcertplay.media.AudioFocusPermanentLossTest" \
@@ -103,6 +109,8 @@ jobs:
             --tests "com.shilapi.xcertplay.CarHotspotSwitchTest" \
             --tests "com.shilapi.xcertplay.SettingsLayoutSourceRulesTest" \
             --tests "com.shilapi.xcertplay.Kx11Stage2IntegrationTest" \
+            --tests "com.shilapi.xcertplay.Kx11HudMapOverlayTest" \
+            --tests "com.shilapi.xcertplay.WirelessHandoffWatchdogTest" \
             --stacktrace
 
       - name: Build debug (coexist with official app)

@@ -15,14 +15,26 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.iap2.wire.Iap2Parameter
 import com.shilapi.xcertplay.iap2.wire.Iap2ParameterList
 import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
+import com.shilapi.xcertplay.iap2.wire.Iap2WireCodec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Iap2ProtocolTest {
+    @Test
+    fun scalarCsmStringsRejectEmbeddedNulWhileListsKeepTheirDelimiters() {
+        val payload = "one\u0000two\u0000".encodeToByteArray()
+        assertThrows(Iap2ProtocolException::class.java) { Iap2WireCodec.readString(payload) }
+        assertThrows(IllegalArgumentException::class.java) { Iap2WireCodec.string("one\u0000two") }
+        assertEquals(listOf("one", "two"), Iap2WireCodec.readStrings(payload))
+        assertEquals("", Iap2WireCodec.readString(byteArrayOf(0)))
+        assertEquals("仪表", Iap2WireCodec.readString(Iap2WireCodec.string("仪表")))
+    }
+
     @Test
     fun catalogRegistersEveryReferenceEndpointOnce() {
         assertEquals(151, Iap2Endpoints.ALL.size)

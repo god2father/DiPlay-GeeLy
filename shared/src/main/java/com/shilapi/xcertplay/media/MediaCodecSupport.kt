@@ -115,8 +115,9 @@ object MediaCodecSupport {
         return false
     }
 
-    /** Wraps one raw AAC-LC access unit in an MPEG-4 ADTS frame. */
+    /** Wraps a raw AAC-LC access unit, or returns empty if the ADTS length field cannot hold it. */
     fun adtsFrame(accessUnit: ByteArray, sampleRate: Int, channels: Int): ByteArray {
+        if (accessUnit.size > 0x1fff - 7) return ByteArray(0)
         val frequencyIndex = aacFrequencyIndex(sampleRate)
         val channelConfig = channels.coerceIn(1, 7)
         val frameLength = accessUnit.size + 7
