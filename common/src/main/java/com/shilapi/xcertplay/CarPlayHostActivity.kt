@@ -2033,6 +2033,7 @@ open class CarPlayHostActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
+            Kx11WakeGuardService.onActivityWindowFocused(javaClass.simpleName)
             refreshConfiguration(source = ThemeModeDiagnostics.Source.WINDOW_FOCUS)
             applyFullscreenMode()
             onClusterLaunchTick()
@@ -5676,8 +5677,9 @@ open class CarPlayHostActivity : ComponentActivity() {
 
             override fun onTransportError(message: String) {
                 runOnUiThread {
-                    if (Kx11ClusterDisplay.supported() && !CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return@runOnUiThread
+                    if (!CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return@runOnUiThread
                     if (controllerGeneration != restartGeneration || startupRetryStopped) return@runOnUiThread
+                    CarPlayBackgroundSession.active = false
                     endKx11ClusterSession()
                     callPopupSessionReady = false
                     updateCallPopupGuard()

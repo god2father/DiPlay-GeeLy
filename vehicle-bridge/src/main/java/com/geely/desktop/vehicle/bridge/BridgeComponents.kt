@@ -78,15 +78,19 @@ internal object Kx11ClientBootWake {
         if (!installed) return false
         val intent = buildWakeIntent()
         return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
             } else {
                 context.startService(intent)
             }
-            Log.i(TAG, "triggered KX11 cold-boot wake for $CLIENT_PACKAGE")
-            true
+            if (started != null) {
+                Log.i(TAG, "triggered KX11 cold-boot wake for $CLIENT_PACKAGE")
+            } else {
+                Log.w(TAG, "could not wake $CLIENT_PACKAGE on boot: service start returned null")
+            }
+            started != null
         }.onFailure {
-            Log.w(TAG, "could not wake $CLIENT_PACKAGE on boot: ${it.javaClass.simpleName}: ${it.message}")
+            Log.w(TAG, "could not wake $CLIENT_PACKAGE on boot: ${it.javaClass.simpleName}")
         }.getOrDefault(false)
     }
 }

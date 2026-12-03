@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
@@ -10,13 +11,16 @@ import android.content.pm.ServiceInfo
 import android.hardware.display.DisplayManager
 import android.os.Binder
 import android.os.Bundle
+import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import com.shilapi.xcertplay.airplay.CarPlayMediaButton
 import com.shilapi.xcertplay.cluster.Kx11ClusterFocusController
 import com.shilapi.xcertplay.cluster.runOfficialClusterSwitch
 import com.shilapi.xcertplay.hud.Kx11DimSettings
 import java.io.File
+import java.time.Duration
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
@@ -26,12 +30,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowDisplayManager
+import org.robolectric.shadows.ShadowLog
+import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -112,6 +119,80 @@ class Kx11Stage2IntegrationTest {
         AirPlayPersistence.saveAutoStartOnBoot(app, true)
         assertTrue(Kx11WakeGuardService.shouldRun(app, model = "KX11_A2"))
         assertFalse(Kx11WakeGuardService.shouldRun(app, model = "CS11_A4"))
+    }
+
+    @Test
+    fun duplicateOffKeepsTheEarliestBaselineAndDuplicateOnDoesNotReopenTheCycle() {
+        val detector = Kx11StrWakeDetector()
+        detector.onScreenOff(1_000, 1_000)
+        detector.onScreenOff(15_000, 1_100)
+        val wake = detector.evaluateWake(16_000, 1_200)
+        assertEquals(Kx11StrWakeDetector.Decision.STR_WAKE, wake.decision)
+        assertEquals(15_000L, wake.elapsedDeltaMs)
+        assertEquals(14_800L, wake.deepSleepMs)
+        assertEquals(Kx11StrWakeDetector.Decision.SHALLOW_WAKE, detector.onScreenWake(90_000, 1_300))
+    }
+
+    @Test
+    fun litStartupAndLateOffBroadcastCannotCreateAnOffCycle() {
+        ShadowBuild.setModel("KX11_A2")
+        AirPlayPersistence.saveAutoStartOnBoot(app, true)
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        shadowOf(display).setState(Display.STATE_ON)
+        val service = Robolectric.buildService(Kx11WakeGuardService::class.java).create()
+        try {
+            val receiver = ReflectionHelpers.getField<BroadcastReceiver>(service.get(), "screenReceiver")
+            ShadowSystemClock.simulateDeepSleep(Duration.ofSeconds(10))
+            receiver.onReceive(app, Intent(Intent.ACTION_SCREEN_ON))
+            receiver.onReceive(app, Intent(Intent.ACTION_SCREEN_OFF))
+            ShadowSystemClock.simulateDeepSleep(Duration.ofSeconds(10))
+            receiver.onReceive(app, Intent(Intent.ACTION_SCREEN_ON))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(shadowOf(app).nextStartedActivity)
+            val logs = ShadowLog.getLogsForTag("DiPlay-KX11Wake").filter { it.msg.startsWith("Screen wake") }
+            assertEquals(2, logs.size)
+            assertTrue(logs.all { it.msg.contains("source=ACTION_SCREEN_ON decision=SHALLOW_WAKE") })
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test
+    fun offStartupUsesTheCurrentScreenOffBaselineForStrWake() {
+        ShadowBuild.setModel("KX11_A2")
+        val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        shadowOf(display).setState(Display.STATE_OFF)
+        val service = Robolectric.buildService(Kx11WakeGuardService::class.java).create()
+        try {
+            val receiver = ReflectionHelpers.getField<BroadcastReceiver>(service.get(), "screenReceiver")
+            ShadowSystemClock.simulateDeepSleep(Duration.ofSeconds(10))
+            shadowOf(display).setState(Display.STATE_ON)
+            receiver.onReceive(app, Intent(Intent.ACTION_SCREEN_ON))
+            assertTrue(ShadowLog.getLogsForTag("DiPlay-KX11Wake").any {
+                it.msg.contains("decision=STR_WAKE elapsedDeltaMs=10000 deepSleepMs=10000")
+            })
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test
+    fun destroyRemovesQueuedWakeTasks() {
+        ShadowBuild.setModel("KX11_A2")
+        AirPlayPersistence.saveAutoStartOnBoot(app, true)
+        Kx11WakeGuardService.bootWakeHandled.set(false)
+        CarPlayBackgroundSession.clear()
+        val service = Robolectric.buildService(Kx11WakeGuardService::class.java).create()
+        service.get().onStartCommand(Intent(Kx11WakeGuardService.ACTION_BOOT_WAKE), 0, 1)
+        val handler = ReflectionHelpers.getField<Handler>(service.get(), "mainHandler")
+        val queued = Runnable { error("Wake handler ran after service destruction") }
+        val delay = Kx11WakeGuardService.bootLaunchDelayMs(SystemClock.uptimeMillis())
+        handler.postDelayed(queued, delay)
+        assertTrue(handler.hasCallbacks(queued))
+        service.destroy()
+        assertFalse(handler.hasCallbacks(queued))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(delay))
+        assertNull(shadowOf(app).nextStartedActivity)
     }
 
     @Test

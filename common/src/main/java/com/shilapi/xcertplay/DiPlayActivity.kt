@@ -418,9 +418,12 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         // Run KX11 one-time safe projection defaults before any early launcher-session redirect.
         Kx11ProjectionDefaults.applyOnceIfNeeded(this)
         Kx11ClusterDisplay.syncFullNaviClusterMapEnabled(this)
-        Kx11WakeGuardService.sync(this)
+        bootAutoLaunchPending = consumeBootAutoLaunchIntent(intent)
+        // A Bluetooth wake can still be preparing the hotspot with boot autostart disabled.
+        if (!bootAutoLaunchPending || Kx11WakeGuardService.shouldRun(this)) Kx11WakeGuardService.sync(this)
         // Back on the home page finishes this activity while the session runs on, so the icon lands here.
-        if (savedInstanceState == null && isLauncherIntent(intent) && CarPlayBackgroundSession.hasSession()) {
+        if (!bootAutoLaunchPending && savedInstanceState == null && isLauncherIntent(intent) &&
+            CarPlayBackgroundSession.hasSession()) {
             openProjection(); finish(); return
         }
         scheduleBackgroundUpdateChecks()
@@ -455,21 +458,18 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             ?.let { runCatching { SettingsCategory.valueOf(it) }.getOrNull() }
         setupStep = savedInstanceState?.getInt("setup_step") ?: SetupGuide.STEP_CAR
         setupFromSettings = savedInstanceState?.getBoolean("setup_from_settings") ?: false
-        page = savedInstanceState?.getString("page") ?: requestedPage(intent)
+        page = if (bootAutoLaunchPending) "home" else savedInstanceState?.getString("page") ?: requestedPage(intent)
             ?: if (setupError == null && SetupGuide.shouldOpenOnLaunch(SetupGuide.seen(this),
                     DiPlayPreferences.phoneAddress(this) != null)) "setup" else "home"
         render()
         scheduleAutomaticVehicleValidation()
         handleWirelessRecovery()
-        if (consumeBluetoothAutoConnectIntent(intent)) {
-            bootAutoLaunchPending = false
+        if (!bootAutoLaunchPending && consumeBluetoothAutoConnectIntent(intent)) {
             if (initialLaunch) {
                 initialLaunch = false
                 startCarHotspotOnLaunch()
             }
             handler.post { connect(true) }
-        } else if (consumeBootAutoLaunchIntent(intent)) {
-            bootAutoLaunchPending = page == "home"
         }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -482,31 +482,30 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
         connectionSettingsReturnCategory = null
+        bootAutoLaunchPending = consumeBootAutoLaunchIntent(intent)
         // CarPlay runs in its own task, so the launcher icon resumes this one. Settings opened from
         // CarPlay carry a "page" extra, which isLauncherIntent rejects.
-        if (isLauncherIntent(intent) && CarPlayBackgroundSession.hasSession()) {
+        if (!bootAutoLaunchPending && isLauncherIntent(intent) && CarPlayBackgroundSession.hasSession()) {
             page = "home"; render(); openProjection(); return
         }
-        page = requestedPage(intent) ?: "home"; render()
+        page = if (bootAutoLaunchPending) "home" else requestedPage(intent) ?: "home"
+        render()
         automaticVehicleValidationStarted = false
         scheduleAutomaticVehicleValidation()
         handleWirelessRecovery()
-        if (consumeBluetoothAutoConnectIntent(intent)) {
-            bootAutoLaunchPending = false
+        if (!bootAutoLaunchPending && consumeBluetoothAutoConnectIntent(intent)) {
             if (initialLaunch) {
                 initialLaunch = false
                 startCarHotspotOnLaunch()
             }
             handler.post { connect(true) }
-        } else if (consumeBootAutoLaunchIntent(intent)) {
-            bootAutoLaunchPending = page == "home"
         }
     }
     private fun consumeBootAutoLaunchIntent(intent: Intent): Boolean {
         val requested = intent.getStringExtra(Kx11WakeGuardService.EXTRA_BOOT_AUTO_LAUNCH) ==
             Kx11WakeGuardService.autoLaunchToken
         intent.removeExtra(Kx11WakeGuardService.EXTRA_BOOT_AUTO_LAUNCH)
-        return requested && setupError == null
+        return requested
     }
     private fun consumeBluetoothAutoConnectIntent(intent: Intent): Boolean {
         val requested = intent.getStringExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT) == PhoneBluetoothReceiver.launchToken
@@ -596,7 +595,7 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
         if (hotspotStartupResult == CarHotspotTethering.Result.PERMISSION_REQUIRED && CarHotspotTethering.permitted(this)) {
             hotspotStartupResult = null
             startupHotspotCancelled = false
-            startCarHotspotOnLaunch()
+            if (!bootAutoLaunchPending) startCarHotspotOnLaunch()
         }
         // The background check runs two minutes after opening, usually while CarPlay is in front: what it
         // found shows when DiPlay comes back, not only after the activity is created again.
@@ -606,23 +605,24 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             (page == "home" || page == "settings" || page == "connection" || page == "setup" || page == "kx11_hub")) render()
         startAppearanceUpdates()
         pausedForAdbSwitchChange = false
-        if (initialLaunch) {
-            initialLaunch = false
-            startCarHotspotOnLaunch()
-            if (setupError == null && !CarPlayBackgroundSession.hasSession() &&
-                DiPlayPreferences.autoConnect(this) && requestedPage(intent) == null && page != "setup") {
-                bootAutoLaunchPending = false
-                handler.post { connect(DiPlayPreferences.autoConnectWireless(this)) }
-            }
-        }
         if (bootAutoLaunchPending) {
             bootAutoLaunchPending = false
-            if (setupError == null && page == "home") {
+            initialLaunch = false
+            // The wake guard has already scheduled hotspot preparation. The wireless controller
+            // waits for readiness if the hotspot is still starting.
+            if (setupError == null) {
                 if (CarPlayBackgroundSession.hasSession() || CarPlayScreen.current() != null) {
                     handler.post { openProjection() }
                 } else if (DiPlayPreferences.phoneAddress(this) != null) {
                     handler.post { connect(true) }
                 }
+            }
+        } else if (initialLaunch) {
+            initialLaunch = false
+            startCarHotspotOnLaunch()
+            if (setupError == null && !CarPlayBackgroundSession.hasSession() &&
+                DiPlayPreferences.autoConnect(this) && requestedPage(intent) == null && page != "setup") {
+                handler.post { connect(DiPlayPreferences.autoConnectWireless(this)) }
             }
         }
     }
@@ -677,7 +677,10 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyFullscreenMode()
+        if (hasFocus) {
+            Kx11WakeGuardService.onActivityWindowFocused(DiPlayActivity::class.java.simpleName)
+            applyFullscreenMode()
+        }
         // Some head units put their own density back without any other callback.
         if (hasFocus && enforceInterfaceSize()) render()
     }
@@ -1997,8 +2000,11 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
             adbToggle(card, R.string.open_after_the_car_starts,
                 R.string.availability_depends_on_your_head_unit_s_startup_settings,
                 read = { AirPlayPersistence.loadAutoStartOnBoot(this) },
-                needsAdb = { CarHotspotSettings.enabled(this) &&
-                    AirPlayPersistence.loadWirelessHotspotMode(this) == WirelessHotspotMode.MANUAL },
+                needsAdb = {
+                    (CarHotspotSettings.enabled(this) &&
+                        AirPlayPersistence.loadWirelessHotspotMode(this) == WirelessHotspotMode.MANUAL) ||
+                        (Kx11DimSettings.isSupported() && !CarHotspotSetup.Permission.BOOT_LAUNCH.granted(this))
+                },
                 permissions = { listOf(CarHotspotSetup.Permission.BOOT_LAUNCH) }) {
                 AirPlayPersistence.saveAutoStartOnBoot(this, it)
                 Kx11WakeGuardService.sync(this)

@@ -109,6 +109,8 @@ jobs:
             --tests "com.shilapi.xcertplay.CarHotspotSwitchTest" \
             --tests "com.shilapi.xcertplay.SettingsLayoutSourceRulesTest" \
             --tests "com.shilapi.xcertplay.Kx11Stage2IntegrationTest" \
+            --tests "com.shilapi.xcertplay.PhoneBluetoothReceiverTest" \
+            --tests "com.shilapi.xcertplay.Kx11WakeReliabilityTest" \
             --tests "com.shilapi.xcertplay.Kx11HudMapOverlayTest" \
             --tests "com.shilapi.xcertplay.WirelessHandoffWatchdogTest" \
             --stacktrace

@@ -29,6 +29,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowBuild
 import org.robolectric.shadows.ShadowSettings
 import org.robolectric.shadows.ShadowToast
 
@@ -153,6 +154,28 @@ class CarHotspotSwitchTest {
         assertEquals(listOf(CarHotspotSetup.Permission.BOOT_LAUNCH), Grant.requested)
         assertTrue(AirPlayPersistence.loadAutoStartOnBoot(activity))
         assertTrue(CarHotspotSettings.enabled(activity))
+    }
+
+    @Test fun kx11BootSwitchRequestsOverlayPermissionEvenWithHotspotOff() {
+        ShadowBuild.setModel("KX11_A2")
+        assertFalse(CarHotspotSettings.enabled(activity))
+        bootSwitch().isChecked = true
+        awaitGrant()
+        assertFalse(AirPlayPersistence.loadAutoStartOnBoot(activity))
+        completeGrant()
+        assertEquals(listOf(CarHotspotSetup.Permission.BOOT_LAUNCH), Grant.requested)
+        assertTrue(AirPlayPersistence.loadAutoStartOnBoot(activity))
+        assertTrue(CarHotspotSetup.Permission.BOOT_LAUNCH.granted(activity))
+        assertFalse(CarHotspotSettings.enabled(activity))
+    }
+
+    @Test fun kx11BootSwitchWithExistingOverlayPermissionAndHotspotOffNeedsNoAdb() {
+        ShadowBuild.setModel("KX11_A2")
+        ShadowSettings.setCanDrawOverlays(true)
+        bootSwitch().isChecked = true
+        assertTrue(AirPlayPersistence.loadAutoStartOnBoot(activity))
+        assertFalse(CarHotspotSettings.enabled(activity))
+        assertNull(Grant.worker)
     }
 
     @Test fun aFailedBootGrantPreservesHotspotAndDoesNotEnableBootLaunch() {

@@ -2,9 +2,11 @@ package com.shilapi.xcertplay
 
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.os.SystemClock
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -12,6 +14,9 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowBuild
+import org.robolectric.shadows.ShadowPausedSystemClock
+import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
@@ -20,6 +25,7 @@ class PhoneBluetoothReceiverTest {
     private val selected = "12:34:56:78:9A:BC"
 
     @Before fun reset() {
+        PhoneBluetoothReceiver.resetDedupForTest()
         DiPlayPreferences.saveConnectOnPhoneBluetooth(app, false)
         app.getSharedPreferences("diplay_phone_wake", Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("diplay_phone_wake_diagnostics", Context.MODE_PRIVATE).edit().clear().commit()
@@ -52,5 +58,70 @@ class PhoneBluetoothReceiverTest {
         assertEquals(DiPlayActivity::class.java.name, launches.single().component?.className)
         assertEquals(PhoneBluetoothReceiver.launchToken, launches.single().getStringExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT))
         assertTrue(PhoneWakeDiagnostics.report(app).contains("result=startActivity-returned"))
+    }
+
+    @Test fun dedupIgnoresOldPreferencesAndTreatsZeroAsAValidReservation() {
+        ReflectionHelpers.setStaticField(ShadowPausedSystemClock::class.java, "currentRealtimeNs", 0L)
+        assertEquals(0L, SystemClock.elapsedRealtime())
+        app.getSharedPreferences("diplay_phone_wake", Context.MODE_PRIVATE).edit()
+            .putLong("last_launch_elapsed", 0L).commit()
+        DiPlayPreferences.saveConnectOnPhoneBluetooth(app, true)
+        var launches = 0
+        val context = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent) { launches++ }
+        }
+
+        PhoneBluetoothReceiver().onReceive(context, event(selected))
+        val report = PhoneWakeDiagnostics.report(app)
+        PhoneBluetoothReceiver().onReceive(context, event(selected))
+        PhoneBluetoothReceiver().onReceive(context, event("AA:BB:CC:DD:EE:FF"))
+        assertEquals(1, launches)
+        assertEquals(report, PhoneWakeDiagnostics.report(app))
+        assertTrue(report.contains("result=startActivity-returned"))
+    }
+
+    @Test fun activityStartExceptionReleasesDedupForImmediateRetry() {
+        DiPlayPreferences.saveConnectOnPhoneBluetooth(app, true)
+        var attempts = 0
+        val context = object : ContextWrapper(app) {
+            override fun startActivity(intent: Intent) {
+                if (++attempts == 1) throw SecurityException()
+            }
+        }
+        val receiver = PhoneBluetoothReceiver()
+        receiver.onReceive(context, event(selected))
+        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=failed failureClass=SecurityException"))
+        receiver.onReceive(context, event(selected))
+        receiver.onReceive(context, event(selected))
+        assertEquals(2, attempts)
+        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=startActivity-returned"))
+    }
+
+    @Test fun kx11NullServiceStartReleasesDedupForImmediateRetry() = assertKx11ServiceRetry(throws = false)
+
+    @Test fun kx11ServiceStartExceptionReleasesDedupForImmediateRetry() = assertKx11ServiceRetry(throws = true)
+
+    private fun assertKx11ServiceRetry(throws: Boolean) {
+        ShadowBuild.setModel("KX11_A2")
+        AirPlayPersistence.saveAutoStartOnBoot(app, false)
+        DiPlayPreferences.saveConnectOnPhoneBluetooth(app, true)
+        val starts = mutableListOf<Intent>()
+        val context = object : ContextWrapper(app) {
+            override fun getApplicationContext(): Context = this
+
+            override fun startForegroundService(intent: Intent): ComponentName? {
+                starts += intent
+                if (starts.size > 1) return intent.component
+                if (throws) throw SecurityException()
+                return null
+            }
+        }
+        val receiver = PhoneBluetoothReceiver()
+        receiver.onReceive(context, event(selected))
+        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=failed"))
+        receiver.onReceive(context, event(selected))
+        receiver.onReceive(context, event(selected))
+        assertEquals(listOf(Kx11WakeGuardService.ACTION_BT_WAKE, Kx11WakeGuardService.ACTION_BT_WAKE), starts.map { it.action })
+        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=matched"))
     }
 }

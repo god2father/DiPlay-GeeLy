@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.view.Display
 import com.shilapi.xcertplay.host.R
@@ -24,6 +25,7 @@ import com.shilapi.xcertplay.network.CarHotspotSettings
 import com.shilapi.xcertplay.network.CarHotspotTethering
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure, permission-free detector that distinguishes genuine Suspend-to-RAM (STR) vehicle wakes
@@ -44,41 +46,52 @@ internal class Kx11StrWakeDetector(
         STR_WAKE,
     }
 
+    data class WakeEvaluation(val decision: Decision, val elapsedDeltaMs: Long, val deepSleepMs: Long)
+
     private var lastElapsedMs: Long? = null
     private var lastUptimeMs: Long? = null
     private var lastTriggerElapsedMs: Long? = null
+    private var screenOff = false
 
     @Synchronized
     fun recordBaseline(elapsedMs: Long, uptimeMs: Long) {
+        if (screenOff) return
         lastElapsedMs = elapsedMs
         lastUptimeMs = uptimeMs
     }
 
     @Synchronized
     fun onScreenOff(elapsedMs: Long, uptimeMs: Long) {
-        lastElapsedMs = elapsedMs
-        lastUptimeMs = uptimeMs
+        if (screenOff) return
+        recordBaseline(elapsedMs, uptimeMs)
+        screenOff = true
     }
 
+    fun onScreenWake(elapsedMs: Long, uptimeMs: Long): Decision = evaluateWake(elapsedMs, uptimeMs).decision
+
     @Synchronized
-    fun onScreenWake(elapsedMs: Long, uptimeMs: Long): Decision {
+    fun evaluateWake(elapsedMs: Long, uptimeMs: Long): WakeEvaluation {
         val prevElapsed = lastElapsedMs
         val prevUptime = lastUptimeMs
-        lastElapsedMs = elapsedMs
-        lastUptimeMs = uptimeMs
-        if (prevElapsed == null || prevUptime == null) return Decision.NO_BASELINE
+        if (prevElapsed == null || prevUptime == null) {
+            recordBaseline(elapsedMs, uptimeMs)
+            return WakeEvaluation(Decision.NO_BASELINE, 0L, 0L)
+        }
+        if (!screenOff) return WakeEvaluation(Decision.SHALLOW_WAKE, 0L, 0L)
 
+        screenOff = false
+        recordBaseline(elapsedMs, uptimeMs)
         val elapsedDelta = (elapsedMs - prevElapsed).coerceAtLeast(0L)
         val uptimeDelta = (uptimeMs - prevUptime).coerceAtLeast(0L)
         val deepSleepMs = (elapsedDelta - uptimeDelta).coerceAtLeast(0L)
-        if (deepSleepMs < minDeepSleepMs) return Decision.SHALLOW_WAKE
+        if (deepSleepMs < minDeepSleepMs) return WakeEvaluation(Decision.SHALLOW_WAKE, elapsedDelta, deepSleepMs)
 
         val prevTrigger = lastTriggerElapsedMs
         if (prevTrigger != null && elapsedMs >= prevTrigger && elapsedMs - prevTrigger < cooldownMs) {
-            return Decision.COOLDOWN
+            return WakeEvaluation(Decision.COOLDOWN, elapsedDelta, deepSleepMs)
         }
         lastTriggerElapsedMs = elapsedMs
-        return Decision.STR_WAKE
+        return WakeEvaluation(Decision.STR_WAKE, elapsedDelta, deepSleepMs)
     }
 
     companion object {
@@ -104,15 +117,22 @@ class Kx11WakeGuardService : Service() {
     private var screenReceiverRegistered = false
     private var displayListenerRegistered = false
     private var lastDefaultDisplayState = Display.STATE_UNKNOWN
+    @Volatile private var destroyed = false
+    private var pendingBtWakes = 0
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (destroyed) return
+            val state = defaultDisplayState()
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    detector.onScreenOff(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
+                    if (state == Display.STATE_OFF || state == Display.STATE_UNKNOWN) {
+                        lastDefaultDisplayState = Display.STATE_OFF
+                        detector.onScreenOff(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
+                    }
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    handlePotentialWake("ACTION_SCREEN_ON")
+                    if (state != Display.STATE_OFF) handlePotentialWake("ACTION_SCREEN_ON")
                 }
             }
         }
@@ -122,26 +142,33 @@ class Kx11WakeGuardService : Service() {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
         override fun onDisplayChanged(displayId: Int) {
-            if (displayId != Display.DEFAULT_DISPLAY) return
-            val manager = getSystemService(DisplayManager::class.java) ?: return
-            val state = manager.getDisplay(Display.DEFAULT_DISPLAY)?.state ?: return
+            if (destroyed || displayId != Display.DEFAULT_DISPLAY) return
+            val state = defaultDisplayState()
+            if (state == Display.STATE_UNKNOWN) return
             val prev = lastDefaultDisplayState
-            lastDefaultDisplayState = state
             if (state == Display.STATE_OFF) {
+                lastDefaultDisplayState = state
                 detector.onScreenOff(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
-            } else if (state == Display.STATE_ON && prev == Display.STATE_OFF) {
-                handlePotentialWake("DisplayListener")
+            } else if (state == Display.STATE_ON) {
+                lastDefaultDisplayState = state
+                if (prev == Display.STATE_OFF) handlePotentialWake("DisplayListener")
             }
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun defaultDisplayState(): Int =
+        getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)?.state ?: Display.STATE_UNKNOWN
+
     override fun onCreate() {
         super.onCreate()
-        detector.recordBaseline(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
+        lastDefaultDisplayState = defaultDisplayState()
+        val elapsed = SystemClock.elapsedRealtime()
+        val uptime = SystemClock.uptimeMillis()
+        if (lastDefaultDisplayState == Display.STATE_OFF) detector.onScreenOff(elapsed, uptime)
+        else detector.recordBaseline(elapsed, uptime)
         val displayManager = getSystemService(DisplayManager::class.java)
-        lastDefaultDisplayState = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.state ?: Display.STATE_UNKNOWN
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -190,6 +217,8 @@ class Kx11WakeGuardService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
             screenReceiverRegistered = false
@@ -246,46 +275,53 @@ class Kx11WakeGuardService : Service() {
         }
         val app = applicationContext
         StartupDiagnosticSnapshot.received(app, true)
-        if (hasOpenOrBackgroundCarPlay()) {
-            Log.i(TAG, "Boot wake ($source): CarPlay already open/active, bringing CarPlay to front")
+        if (CarPlayBackgroundSession.active) {
             bringCarPlayToFront(app, "boot-$source")
             return
         }
         val delayMs = bootLaunchDelayMs(SystemClock.uptimeMillis())
-        Log.i(TAG, "Boot wake ($source): bringing up hotspot and launching DiPlay in ${delayMs}ms")
+        Log.i(TAG, "Boot wake ($source): preparing hotspot and resuming CarPlay in ${delayMs}ms")
         scheduleHotspotEnable(app, "boot-$source", retryOnFailure = true)
         mainHandler.postDelayed({
-            if (!shouldRun(app)) return@postDelayed
-            if (hasOpenOrBackgroundCarPlay()) {
-                bringCarPlayToFront(app, "boot-$source-delayed")
-                return@postDelayed
-            }
-            launchDiPlayForAutoConnect(app, "boot-$source")
+            resumeOrLaunchAfterWake(app, "boot-$source", "KX11 boot wake", canContinue = { shouldRun(app) })
         }, delayMs)
     }
 
     private fun handleBtWake(source: String) {
-        val finishIfTransient: () -> Unit = {
-            mainHandler.post {
-                if (!shouldRun(this@Kx11WakeGuardService)) {
-                    stopForegroundCompat()
-                    stopSelf()
-                }
-            }
-        }
         val now = SystemClock.elapsedRealtime()
         val prev = lastBtWakeElapsedMs.get()
-        if (prev > 0L && now >= prev && now - prev < BT_WAKE_COOLDOWN_MS) {
+        if (prev != NO_BT_WAKE && now >= prev && now - prev < BT_WAKE_COOLDOWN_MS) {
             Log.d(TAG, "BT wake ($source) suppressed by cooldown")
-            finishIfTransient()
+            stopIfTransient()
             return
         }
         lastBtWakeElapsedMs.set(now)
+        pendingBtWakes++
+        // A transient service must stay alive through both hotspot preparation and async session teardown.
+        var remaining = 2
+        val complete = {
+            if (--remaining == 0) {
+                pendingBtWakes--
+                stopIfTransient()
+            }
+        }
         val app = applicationContext
         Log.i(TAG, "BT wake ($source): ensuring hotspot and reconnecting CarPlay")
-        scheduleHotspotEnable(app, "bt-$source", retryOnFailure = true, onComplete = finishIfTransient)
+        scheduleHotspotEnable(app, "bt-$source", retryOnFailure = true, onComplete = {
+            if (!destroyed) mainHandler.post { if (!destroyed) complete() }
+        })
         mainHandler.post {
-            resumeOrLaunchAfterWake(app, "bt-$source", "KX11 Bluetooth wake")
+            resumeOrLaunchAfterWake(app, "bt-$source", "KX11 Bluetooth wake") { submitted ->
+                if (!submitted) lastBtWakeElapsedMs.compareAndSet(now, NO_BT_WAKE)
+                complete()
+            }
+        }
+    }
+
+    private fun stopIfTransient() {
+        if (pendingBtWakes == 0 && !shouldRun(this)) {
+            stopForegroundCompat()
+            stopSelf()
         }
     }
 
@@ -297,7 +333,7 @@ class Kx11WakeGuardService : Service() {
     ) {
         if (!CarHotspotSettings.shouldEnable(
                 app,
-                AirPlayPersistence.loadWirelessEnabled(app),
+                true,
                 AirPlayPersistence.loadWirelessHotspotMode(app),
             )
         ) {
@@ -325,7 +361,7 @@ class Kx11WakeGuardService : Service() {
         val result = runCatching {
             CarHotspotTethering.enable(
                 context = app,
-                isCancelled = { false },
+                isCancelled = { destroyed },
                 log = { msg -> Log.i(TAG, msg) },
             )
         }.onFailure {
@@ -336,11 +372,10 @@ class Kx11WakeGuardService : Service() {
     }
 
     private fun handlePotentialWake(source: String) {
-        val decision = detector.onScreenWake(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
-        if (decision != Kx11StrWakeDetector.Decision.STR_WAKE) {
-            Log.d(TAG, "Ignored wake from $source decision=$decision")
-            return
-        }
+        val wake = detector.evaluateWake(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis())
+        Log.i(TAG, "Screen wake source=$source decision=${wake.decision} elapsedDeltaMs=${wake.elapsedDeltaMs} " +
+            "deepSleepMs=${wake.deepSleepMs} active=${CarPlayBackgroundSession.active} canDrawOverlays=${Settings.canDrawOverlays(this)}")
+        if (wake.decision != Kx11StrWakeDetector.Decision.STR_WAKE) return
         if (!shouldRun(this)) {
             stopForegroundCompat()
             stopSelf()
@@ -353,19 +388,26 @@ class Kx11WakeGuardService : Service() {
         val app = applicationContext
         scheduleHotspotEnable(app, "str-$source", retryOnFailure = true)
         mainHandler.post {
-            resumeOrLaunchAfterWake(app, "str-$source", "KX11 STR wake")
+            resumeOrLaunchAfterWake(app, "str-$source", "KX11 STR wake", canContinue = { shouldRun(app) })
         }
     }
 
-    private fun resumeOrLaunchAfterWake(app: Context, label: String, reason: String) {
+    private fun resumeOrLaunchAfterWake(
+        app: Context,
+        label: String,
+        reason: String,
+        canContinue: () -> Boolean = { true },
+        onComplete: (Boolean) -> Unit = {},
+    ) {
+        if (destroyed || !canContinue()) return
         if (CarPlayBackgroundSession.active) {
-            bringCarPlayToFront(app, "$label-active")
+            onComplete(bringCarPlayToFront(app, "$label-active"))
             return
         }
         val openScreen = CarPlayScreen.current()
         if (openScreen != null) {
             openScreen.onVehicleStrWake(reason)
-            bringCarPlayToFront(app, "$label-reconnect")
+            onComplete(bringCarPlayToFront(app, "$label-reconnect"))
             return
         }
         if (CarPlayBackgroundSession.hasSession()) {
@@ -373,42 +415,45 @@ class Kx11WakeGuardService : Service() {
             // cleanly so DiPlay starts a fresh connection instead of adopting a dead controller.
             Log.i(TAG, "$label clearing stale background session without host activity")
             CarPlayBackgroundSession.stop {
+                if (destroyed) return@stop
                 mainHandler.post {
-                    launchDiPlayForAutoConnect(app, "$label-recreate")
+                    if (!destroyed && canContinue()) onComplete(launchDiPlayForAutoConnect(app, "$label-recreate"))
                 }
             }
             return
         }
-        launchDiPlayForAutoConnect(app, label)
+        onComplete(launchDiPlayForAutoConnect(app, label))
     }
 
-    private fun hasOpenOrBackgroundCarPlay(): Boolean =
-        CarPlayScreen.current() != null || CarPlayBackgroundSession.hasSession()
-
-    private fun bringCarPlayToFront(app: Context, label: String) {
+    private fun bringCarPlayToFront(app: Context, label: String): Boolean {
         val intent = CarPlayScreen.intent(app).addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
         )
-        runCatching {
-            app.startActivity(intent)
-            StartupDiagnosticSnapshot.launchResult(app)
-            Log.i(TAG, "$label brought CarPlay screen to front")
-        }.onFailure { error ->
-            if (error is RuntimeException) StartupDiagnosticSnapshot.launchResult(app, error)
-            Log.w(TAG, "$label could not bring CarPlay screen to front", error)
-        }
+        return requestActivity(app, label, intent)
     }
 
-    private fun launchDiPlayForAutoConnect(app: Context, label: String) {
+    private fun launchDiPlayForAutoConnect(app: Context, label: String): Boolean =
+        requestActivity(app, label, buildLaunchIntent(app, autoLaunch = true))
+
+    private fun requestActivity(app: Context, source: String, intent: Intent): Boolean {
+        val target = requireNotNull(intent.component).shortClassName.substringAfterLast('.')
+        val observation = WakeLaunch(source, target, SystemClock.elapsedRealtime())
+        pendingWakeLaunch = observation
+        val autoLaunch = intent.hasExtra(EXTRA_BOOT_AUTO_LAUNCH)
         try {
-            app.startActivity(buildLaunchIntent(app, autoLaunch = true))
-            StartupDiagnosticSnapshot.launchResult(app)
-            Log.i(TAG, "$label launched DiPlayActivity (autoLaunch=true)")
+            app.startActivity(intent)
         } catch (error: RuntimeException) {
+            if (pendingWakeLaunch === observation) pendingWakeLaunch = null
             StartupDiagnosticSnapshot.launchResult(app, error)
-            Log.w(TAG, "$label could not launch DiPlayActivity", error)
+            Log.w(TAG, "$source could not request $target launch: ${error.javaClass.simpleName}")
+            return false
         }
+        StartupDiagnosticSnapshot.launchResult(app)
+        Log.i(TAG, "$source requested $target launch (autoLaunch=$autoLaunch, canDrawOverlays=${Settings.canDrawOverlays(app)})")
+        return true
     }
+
+    private data class WakeLaunch(val source: String, val target: String, val requestedAtMs: Long)
 
     companion object {
         private const val TAG = "DiPlay-KX11Wake"
@@ -423,9 +468,12 @@ class Kx11WakeGuardService : Service() {
         private const val WARM_BOOT_LAUNCH_DELAY_MS = 1_500L
         private const val BOOT_HOTSPOT_RETRY_DELAY_MS = 5_000L
         private const val BT_WAKE_COOLDOWN_MS = 15_000L
+        private const val NO_BT_WAKE = Long.MIN_VALUE
+        private const val FOCUS_OBSERVATION_WINDOW_MS = 30_000L
+        private var pendingWakeLaunch: WakeLaunch? = null
 
         internal val bootWakeHandled = AtomicBoolean(false)
-        internal val lastBtWakeElapsedMs = java.util.concurrent.atomic.AtomicLong(0L)
+        internal val lastBtWakeElapsedMs = AtomicLong(NO_BT_WAKE)
         internal val autoLaunchToken: String = java.util.UUID.randomUUID().toString()
 
         internal fun bootLaunchDelayMs(uptimeMs: Long): Long =
@@ -444,25 +492,39 @@ class Kx11WakeGuardService : Service() {
             startWakeIntent(app, intent, "boot wake ($source)")
         }
 
-        fun triggerBtWake(context: Context, source: String = "PhoneBluetoothReceiver") {
+        fun triggerBtWake(context: Context, source: String = "PhoneBluetoothReceiver"): Boolean {
             val app = context.applicationContext
-            if (!Kx11DimSettings.isSupported()) return
+            if (!Kx11DimSettings.isSupported()) return false
             val intent = Intent(app, Kx11WakeGuardService::class.java).apply {
                 action = ACTION_BT_WAKE
                 putExtra(EXTRA_WAKE_SOURCE, source)
             }
-            startWakeIntent(app, intent, "BT wake ($source)")
+            return startWakeIntent(app, intent, "BT wake ($source)")
         }
 
-        private fun startWakeIntent(app: Context, intent: Intent, label: String) {
-            runCatching {
+        private fun startWakeIntent(app: Context, intent: Intent, label: String): Boolean {
+            val started = try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     app.startForegroundService(intent)
                 } else {
                     app.startService(intent)
                 }
-            }.onFailure {
-                Log.w(TAG, "Could not trigger $label: ${it.javaClass.simpleName}: ${it.message}")
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Could not trigger $label: ${error.javaClass.simpleName}")
+                return false
+            }
+            if (started == null) Log.w(TAG, "Could not trigger $label: service start returned null")
+            return started != null
+        }
+
+        internal fun onActivityWindowFocused(activityName: String) {
+            val wake = pendingWakeLaunch ?: return
+            val elapsed = SystemClock.elapsedRealtime() - wake.requestedAtMs
+            if (elapsed !in 0L..FOCUS_OBSERVATION_WINDOW_MS) {
+                pendingWakeLaunch = null
+            } else if (activityName == wake.target) {
+                pendingWakeLaunch = null
+                Log.i(TAG, "Wake activity focused source=${wake.source} elapsedMs=$elapsed target=$activityName")
             }
         }
 
