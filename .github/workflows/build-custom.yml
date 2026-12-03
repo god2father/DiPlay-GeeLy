@@ -86,6 +86,7 @@ jobs:
             --tests "com.shilapi.xcertplay.hud.Kx11DimMenuControllerTest" \
             --tests "com.shilapi.xcertplay.airplay.RtpAudioReorderBufferTest" \
             --tests "com.shilapi.xcertplay.media.Kx11SmoothPcmPacerTest" \
+            --tests "com.shilapi.xcertplay.media.AndroidMediaSinkPacerRecoveryTest" \
             --tests "com.shilapi.xcertplay.airplay.BufferedAudio*Test" \
             --tests "com.shilapi.xcertplay.airplay.BufferedMusicClockTrimTest" \
             --tests "com.shilapi.xcertplay.airplay.CarPlayMediaEngineSessionProofTest" \

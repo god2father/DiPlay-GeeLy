@@ -152,6 +152,27 @@ class Kx11SmoothPcmPacerTest {
         assertEquals(1L, pacer.underruns)
     }
 
+    @Test fun restartTrimsTwoSecondsOfBacklogAndFadesInTheNewestPcm() {
+        val pacer = Kx11SmoothPcmPacer(48_000, 1, 500, 12_320)
+        val block = ByteArray(pacer.blockBytes)
+        val tone = pcm(96_000) { if (it < 96_000 - pacer.startFrames) -12_000 else 12_000 }
+        pacer.offer(tone, 0, tone.size, 0L)
+        assertTrue(pacer.readBlock(block, 0L, TAIL_NS, inputIdle = false, priming = true))
+        assertFalse(pacer.rebuffering)
+        pacer.offer(tone, tone.size - block.size, block.size, BLOCK_NS)
+        pacer.trimForRestart()
+
+        assertEquals(pacer.startFrames, pacer.bufferedFrames)
+        assertEquals(96_000L - pacer.startFrames, pacer.trimFrames)
+        assertTrue(pacer.rebuffering)
+        assertTrue(pacer.readBlock(block, BLOCK_NS, TAIL_NS, inputIdle = false, priming = true))
+        assertEquals(0, block.sample(0))
+        assertTrue((1..239).all { block.sample(it) - block.sample(it - 1) in 50..51 })
+        assertEquals(12_000, block.sample(239))
+        assertEquals(12_000, block.sample(pacer.blockFrames - 1))
+        assertFalse(pacer.rebuffering)
+    }
+
     @Test fun onlyIdleTailsMayStartBelowWatermarkAndOverflowIsCountedInFrames() {
         val pacer = Kx11SmoothPcmPacer(48_000, 2, 500, TRACK_FRAMES)
         val block = ByteArray(pacer.blockBytes)

@@ -1955,6 +1955,8 @@ private class AudioRenderer(
     private var softwareOpusDecoder: SoftwareOpusDecoder? = null
     @Volatile private var track: AudioTrack? = null
     private val bufferedTrackLock = if (format.payloadType == BufferedAudioStream.STREAM_TYPE) Any() else null
+    private val pacedTrackLock = Any()
+    private var buildPacedTrack: (() -> AudioTrack)? = null
     private var musicOutput = false
     private var pcmPacer: Kx11SmoothPcmPacer? = null
     @Volatile private var pacerThread: Thread? = null
@@ -1983,7 +1985,7 @@ private class AudioRenderer(
     private val frameBytes = if (format.channels >= 2) 4 else 2
     private var totalWrittenFrames = 0L
     private val ambientMedia = AmbientMusicActivityPolicy.acceptsAudio(format.audioType, format.payloadType)
-    private val ambientEnvelope = AmbientMusicEnvelope()
+    private var ambientEnvelope = AmbientMusicEnvelope()
     private val ambientBass = AmbientMusicBassAnalyzer(format.sampleRate, pcmChannels)
     private val ambientBands = AmbientMusicBandAnalyzer(format.sampleRate, pcmChannels)
     private var ambientRendererToken = 0L
@@ -2063,7 +2065,7 @@ private class AudioRenderer(
     }
 
     override fun close() {
-        running = false
+        synchronized(pacedTrackLock) { running = false }
         bufferedTrackLock?.let { lock ->
             queue.clear()
             // Cut off the old song even if the decoder is blocked in write() or codec teardown.
@@ -2118,8 +2120,10 @@ private class AudioRenderer(
                 // Report Settings changes from this worker, never from the UI thread, also between prompts.
                 applyNavigationAttenuation()
                 audioFocusCoordinator.refreshSpeechPlayback()
-                if (routeRefreshRequested.getAndSet(false)) applyPreferredOutput()
-                if (pacer == null) resumePlaybackIfRequested(track)
+                if (pacer == null) {
+                    if (routeRefreshRequested.getAndSet(false)) applyPreferredOutput()
+                    resumePlaybackIfRequested(track)
+                }
                 diagnosticStage = "packet"
                 queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let(::handle)
                 // Output becomes ready asynchronously, including after the last packet of a burst.
@@ -2222,26 +2226,31 @@ private class AudioRenderer(
         bytesPerSecond = format.sampleRate * frameBytes
         val trackBufferBytes = if (usePacer) maxOf(minBuffer * 4, bytesPerSecond * PACER_TRACK_MILLIS / 1000)
             else plan.trackBufferBytes
-        val built: AudioTrack
-        var routeLabel: String
-        diagnosticStage = "track-build"
-        if (streamOverride == 0) {
-            attributes = audioAttributesFor(selection)
-            routeLabel = "usage"
-            built = AudioTrack.Builder()
+        val buildUsageTrack = {
+            AudioTrack.Builder()
                 .setAudioAttributes(attributes)
                 .setAudioFormat(pcmFormat(encoding, channelMask))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .setBufferSizeInBytes(trackBufferBytes)
                 .build()
+        }
+        var buildOutput = buildUsageTrack
+        val built: AudioTrack
+        var routeLabel: String
+        diagnosticStage = "track-build"
+        if (streamOverride == 0) {
+            routeLabel = "usage"
+            built = buildUsageTrack()
         } else {
             val streamType = streamOverride
             routeLabel = "streamType=$streamType"
+            val buildLegacyTrack = {
+                AudioTrack(streamType, format.sampleRate, channelMask, encoding,
+                    trackBufferBytes, AudioTrack.MODE_STREAM)
+            }
+            buildOutput = buildLegacyTrack
             built = LegacyAudioFallback.build(
-                createLegacy = {
-                    AudioTrack(streamType, format.sampleRate, channelMask, encoding,
-                        trackBufferBytes, AudioTrack.MODE_STREAM)
-                },
+                createLegacy = buildLegacyTrack,
                 isInitialized = { it.state == AudioTrack.STATE_INITIALIZED },
                 release = { it.release() },
                 createFallback = {
@@ -2250,12 +2259,8 @@ private class AudioRenderer(
                     actualLegacyStreamType = null
                     Log.w(TAG, "streamType=$streamType rejected by this ROM; falling back to usage-based track")
                     attributes = audioAttributesFor(selection)
-                    AudioTrack.Builder()
-                        .setAudioAttributes(attributes)
-                        .setAudioFormat(pcmFormat(encoding, channelMask))
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setBufferSizeInBytes(trackBufferBytes)
-                        .build()
+                    buildOutput = buildUsageTrack
+                    buildUsageTrack()
                 },
             )
         }
@@ -2268,17 +2273,14 @@ private class AudioRenderer(
         }
         applyNavigationAttenuation()
         applyPreferredOutput()
-        if (ambientMedia) {
-            ambientRendererToken = AmbientMusicController.openRenderer(ambientSinkToken, ambientEnvelope) {
-                built.playbackHeadPosition to (running && built.playState == AudioTrack.PLAYSTATE_PLAYING)
-            }
-        }
+        bindAmbientRenderer(built)
         diagnosticStage = "track-attributes"
         trackAttributes = audioTrackAttributesForFocus(built, attributes)
         diagnosticStage = "track-capacity"
         val trackFrames = built.bufferSizeInFrames
         val capacityBytes = trackFrames * frameBytes
         pcmPacer = if (usePacer) {
+            buildPacedTrack = buildOutput
             Kx11SmoothPcmPacer(format.sampleRate, format.channels, MediaAudioBuffer.sanitize(mediaBufferMillis), trackFrames)
         } else null
         startThresholdBytes = pcmPacer?.let { it.startFrames * frameBytes }
@@ -2316,9 +2318,16 @@ private class AudioRenderer(
         )
     }
 
+    private fun bindAmbientRenderer(output: AudioTrack) {
+        if (!ambientMedia) return
+        ambientRendererToken = AmbientMusicController.openRenderer(ambientSinkToken, ambientEnvelope) {
+            output.playbackHeadPosition to (running && output.playState == AudioTrack.PLAYSTATE_PLAYING)
+        }
+    }
+
     // carlito | Reapply preferences when USB/Bluetooth devices change; a missing device uses system routing.
-    private fun applyPreferredOutput() {
-        val output = track ?: return
+    private fun applyPreferredOutput(output: AudioTrack? = track) {
+        if (output == null) return
         val channel = mappedChannel ?: return
         val preferred = preferredOutput(channel) ?: return
         val device = preferred.resolve(audioManager)
@@ -2779,20 +2788,30 @@ private class AudioRenderer(
         }
     }
 
-    private fun paceTrack(track: AudioTrack, pacer: Kx11SmoothPcmPacer) {
+    private fun paceTrack(initialTrack: AudioTrack, pacer: Kx11SmoothPcmPacer, nowNs: () -> Long = System::nanoTime) {
         val block = ByteArray(pacer.blockBytes)
+        var track = initialTrack
         var offset = block.size
         var draining = false
         var capacityBytes = track.bufferSizeInFrames * frameBytes
         while (running) {
+            if (routeRefreshRequested.getAndSet(false)) applyPreferredOutput(track)
             resumePlaybackIfRequested(track)
             logStatsIfDue()
-            val now = System.nanoTime()
+            val now = nowNs()
             val head = track.playbackHeadPosition
             val queuedBytes = bufferProgress.queuedBytes(head)
-            if (playbackStarted) {
-                val pending = queuedBytes > 0 || offset < block.size
-                watchMediaTrack(track, now, head, pending && pacer.hasRecentPcm(now, STALL_INPUT_GAP_NS))
+            if (playbackStarted && mediaTrackStalled(now, head, queuedBytes > 0 || offset < block.size)) {
+                val rebuilt = rebuildPacedTrack(track, pacer)
+                if (!running) return
+                if (rebuilt != null) {
+                    track = rebuilt
+                    capacityBytes = rebuilt.bufferSizeInFrames * frameBytes
+                    offset = block.size
+                    draining = false
+                    continue
+                }
+                restartMediaTrack(track)
             }
 
             if (offset == block.size) {
@@ -2805,12 +2824,6 @@ private class AudioRenderer(
                         rebufferCount++
                         capacityBytes = track.bufferSizeInFrames * frameBytes
                     }
-                    Thread.sleep(PACER_POLL_MILLIS)
-                    continue
-                }
-                // The playback head supplies the cadence, including the sound card's clock drift.
-                // A wall clock fixed at 50 writes/s would run behind a 48,077 Hz track.
-                if (playbackStarted && capacityBytes - queuedBytes < block.size && queuedBytes > 0) {
                     Thread.sleep(PACER_POLL_MILLIS)
                     continue
                 }
@@ -2830,6 +2843,7 @@ private class AudioRenderer(
 
             val remaining = block.size - offset
             val writeStarted = System.nanoTime()
+            // The nonblocking write reports real capacity even if the reported head freezes.
             val count = track.write(block, offset, remaining, AudioTrack.WRITE_NON_BLOCKING)
             maxWriteMs = maxOf(maxWriteMs, (System.nanoTime() - writeStarted) / 1_000_000L)
             if (count < 0) {
@@ -2854,6 +2868,58 @@ private class AudioRenderer(
         }
     }
 
+    private fun rebuildPacedTrack(currentTrack: AudioTrack, pacer: Kx11SmoothPcmPacer): AudioTrack? {
+        runCatching { report("Audio: media track stall detected; rebuilding paced track") }
+        var candidate: AudioTrack? = null
+        val rebuilt = runCatching {
+            checkNotNull(buildPacedTrack).invoke().also {
+                candidate = it
+                if (!running) {
+                    runCatching { it.release() }
+                    return null
+                }
+                check(it.state == AudioTrack.STATE_INITIALIZED && it.bufferSizeInFrames > 0)
+                applyNavigationAttenuation()
+                applyPreferredOutput(it)
+            }
+        }.getOrElse { error ->
+            candidate?.let { runCatching { it.release() } }
+            Log.e(TAG, "paced AudioTrack rebuild failed", error)
+            runCatching { report("Audio: paced track rebuild failed; restarting existing track: ${error.message}") }
+            return null
+        }
+        val published = synchronized(pacedTrackLock) {
+            if (!running) {
+                false
+            } else {
+                track = rebuilt
+                if (ambientMedia) {
+                    ambientEnvelope = AmbientMusicEnvelope()
+                    runCatching { bindAmbientRenderer(rebuilt) }
+                }
+                true
+            }
+        }
+        if (!published) {
+            runCatching { rebuilt.release() }
+            return null
+        }
+        // Acquire the replacement first so an existing media focus request stays active.
+        runCatching { requestAudioFocus() }
+        runCatching { audioFocusCoordinator.release(currentTrack) }
+        runCatching { currentTrack.pause() }
+        runCatching { currentTrack.flush() }
+        runCatching { currentTrack.stop() }
+        runCatching { currentTrack.release() }
+        bufferProgress = AudioBufferProgress(frameBytes)
+        totalWrittenFrames = 0L
+        lastPlaybackHeadFrames = null
+        playbackStarted = false
+        stallSinceNs = 0L
+        pacer.trimForRestart()
+        return rebuilt
+    }
+
     private fun stopPacer() {
         val worker = pacerThread ?: return
         worker.interrupt()
@@ -2876,19 +2942,28 @@ private class AudioRenderer(
     }
 
     private fun watchMediaTrack(track: AudioTrack, now: Long, head: Int, hasPlaybackDemand: Boolean) {
-        if (!running || !hasPlaybackDemand || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+        if (!mediaTrackStalled(now, head, running && hasPlaybackDemand && track.playState == AudioTrack.PLAYSTATE_PLAYING)) return
+        runCatching { report("Audio: media track stall detected; restarting track") }
+        restartMediaTrack(track)
+    }
+
+    private fun mediaTrackStalled(now: Long, head: Int, hasPlaybackDemand: Boolean): Boolean {
+        if (!running || !hasPlaybackDemand) {
             stallSinceNs = 0L
-            return
+            return false
         }
         if (stallSinceNs == 0L || head != stallHead || now - lastStallCheckNs >= STALL_INPUT_GAP_NS) {
             stallSinceNs = now
             stallHead = head
         }
         lastStallCheckNs = now
-        if (now - stallSinceNs < MEDIA_STALL_NS || lastStallRestartNs?.let { now - it < STALL_RESTART_INTERVAL_NS } == true) return
+        if (now - stallSinceNs < MEDIA_STALL_NS || lastStallRestartNs?.let { now - it < STALL_RESTART_INTERVAL_NS } == true) return false
         lastStallRestartNs = now
         stallSinceNs = now
-        runCatching { report("Audio: media track stall detected; restarting track") }
+        return true
+    }
+
+    private fun restartMediaTrack(track: AudioTrack) {
         if (running) runCatching {
             if (playTrack(track, restart = true)) underrunsAtPlaybackStart = track.underrunCount
         }
@@ -3129,6 +3204,7 @@ private class AudioRenderer(
     private fun release() {
         if (released) return
         pcmPacer = null
+        buildPacedTrack = null
         val releasedTrack = track
         NavigationPlayback.close(navigationPlaybackToken)
         AmbientMusicController.closeRenderer(ambientRendererToken)

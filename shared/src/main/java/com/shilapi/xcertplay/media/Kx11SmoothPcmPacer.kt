@@ -33,9 +33,15 @@ internal class Kx11SmoothPcmPacer(sampleRate: Int, channels: Int, targetMillis: 
         lastOfferNs = nowNs
     }
 
+    /** Called by the playback consumer when it replaces a stalled AudioTrack. */
     @Synchronized
-    fun hasRecentPcm(nowNs: Long, maxAgeNs: Long): Boolean =
-        ring.frames > 0 && nowNs - lastOfferNs < maxAgeNs
+    fun trimForRestart() {
+        val staleFrames = (ring.frames - startFrames).coerceAtLeast(0)
+        ring.discard(staleFrames)
+        trimFrames += staleFrames
+        lastFrame.fill(0)
+        rebuffering = true
+    }
 
     /** Produces one complete PCM block, or waits for the start/recovery watermark. */
     fun readBlock(output: ByteArray, nowNs: Long, tailWaitNs: Long, inputIdle: Boolean, priming: Boolean = false): Boolean {
@@ -103,7 +109,7 @@ internal class PcmRingBuffer(private val capacityFrames: Int, private val frameB
         val retained = minOf(count, capacityFrames)
         val skipped = count - retained
         val evicted = (frames + retained - capacityFrames).coerceAtLeast(0)
-        advance(evicted)
+        discard(evicted)
         val tail = (head + frames) % capacityFrames
         val start = offset + skipped * frameBytes
         val first = minOf(retained, capacityFrames - tail) * frameBytes
@@ -117,10 +123,10 @@ internal class PcmRingBuffer(private val capacityFrames: Int, private val frameB
         val first = minOf(count, capacityFrames - head) * frameBytes
         bytes.copyInto(output, 0, head * frameBytes, head * frameBytes + first)
         bytes.copyInto(output, first, 0, count * frameBytes - first)
-        advance(count)
+        discard(count)
     }
 
-    private fun advance(count: Int) {
+    fun discard(count: Int) {
         head = (head + count) % capacityFrames
         frames -= count
     }

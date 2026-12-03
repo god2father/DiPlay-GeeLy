@@ -70,7 +70,6 @@ import com.shilapi.xcertplay.hud.BydVehicleField
 import com.shilapi.xcertplay.hud.BydVehicleFieldStore
 import com.shilapi.xcertplay.hud.BydVehicleProbeOutcome
 import com.shilapi.xcertplay.hud.Kx11DimSettings
-import com.shilapi.xcertplay.hud.Kx11HudMapGravity
 import com.shilapi.xcertplay.hud.Kx11HudMode
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.media.AmbientColorMode
@@ -7455,13 +7454,8 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
     private val FOCUS_RING get() = palette.focusRing
 
     private fun kx11HubPage(content: LinearLayout) {
-        settingsPageTitle(content, getString(R.string.kx11_hub_title), getString(R.string.kx11_hub_summary))
-        section(content, getString(R.string.kx11_hub_section_title), R.drawable.ic_dp_dashboard) { card ->
-            val hudMode = Kx11DimSettings.hudMode(this)
-            kx11HudControls(card, hudMode)
-            if (hudMode == Kx11HudMode.OEM_DIM) {
-                kx11TrafficLightProbeControls(card)
-            }
+        section(content, getString(R.string.kx11_hub_title), R.drawable.ic_dp_dashboard) { card ->
+            kx11HudControls(card)
             toggle(
                 card,
                 getString(R.string.kx11_dim_cluster_media_title),
@@ -7495,105 +7489,17 @@ class DiPlayActivity : ComponentActivity(), AppAppearanceOwner {
                 com.shilapi.xcertplay.hud.Kx11DimSettings.setNoDuckMusicEnabled(this, enabled)
                 markReconnectNeeded()
             }
-            val kx11ClusterSyncChecked =
-                com.shilapi.xcertplay.hud.Kx11DimSettings.clusterFullNaviLayoutEnabled(this) ||
-                    AirPlayPersistence.loadClusterMapEnabled(this)
-            reconnectingToggle(
-                card,
-                getString(R.string.kx11_cluster_full_navi_title),
-                getString(R.string.kx11_cluster_full_navi_description),
-                kx11ClusterSyncChecked,
-            ) { enabled ->
-                com.shilapi.xcertplay.hud.Kx11DimSettings.setClusterFullNaviLayoutEnabled(this, enabled)
-                AirPlayPersistence.saveClusterMapEnabled(this, enabled)
-                com.shilapi.xcertplay.hud.Kx11DimMenuController.settingChanged(this, enabled)
-                render()
-            }
-            val themedClusterEnabled = Kx11ClusterThemeSettings.isEnabled(this)
-            reconnectingToggle(
-                card,
-                getString(R.string.kx11_themed_cluster_title),
-                getString(R.string.kx11_themed_cluster_description),
-                themedClusterEnabled,
-            ) { enabled ->
-                Kx11ClusterThemeSettings.setEnabled(this, enabled)
-                render()
-            }
-            if (themedClusterEnabled) {
-                val themes = Kx11ClusterTheme.entries
-                val current = Kx11ClusterThemeSettings.selectedTheme(this)
-                choice(
-                    card,
-                    getString(R.string.kx11_themed_cluster_style_title),
-                    themes.map { getString(it.titleRes) },
-                    themes.indexOf(current).coerceAtLeast(0),
-                    reconnects = false,
-                ) { index ->
-                    Kx11ClusterThemeSettings.setSelectedTheme(this, themes[index])
-                }
-            }
-            toggle(
-                card,
-                getString(R.string.kx11_calibration_grid_title),
-                getString(R.string.kx11_calibration_grid_description),
-                Kx11ClusterThemeSettings.calibrationGridEnabled(this),
-            ) { enabled ->
-                Kx11ClusterThemeSettings.setCalibrationGridEnabled(this, enabled)
-            }
-            card.addView(
-                button(getString(R.string.kx11_cluster_lab_button), false) {
-                    showKx11ClusterProbeLabDialog()
-                },
-                matchButton(12, 56),
-            )
         }
     }
 
-    private fun kx11HudControls(card: LinearLayout, mode: Kx11HudMode) {
-        val modes = Kx11HudMode.entries
-        choice(card, getString(R.string.kx11_hud_mode_title), modes.map {
-            getString(when (it) {
-                Kx11HudMode.OFF -> R.string.kx11_hud_mode_off
-                Kx11HudMode.OEM_DIM -> R.string.kx11_hud_mode_oem
-                Kx11HudMode.MAP_OVERLAY -> R.string.kx11_hud_mode_map
-            })
-        }, mode.ordinal, reconnects = false, wrapLabel = true) { index ->
-            val next = modes[index]
-            Kx11HudMapOverlay.applyMode(this, next)
-            if (next == Kx11HudMode.MAP_OVERLAY || mode == Kx11HudMode.MAP_OVERLAY) markReconnectNeeded()
-            render()
-        }
-        card.addView(choiceNote(getString(R.string.kx11_hud_mode_description)))
-        if (mode != Kx11HudMode.MAP_OVERLAY) return
-
-        val displays = Kx11DimSettings.hudMapDisplayIds
-        choice(card, getString(R.string.kx11_hud_display_title),
-            listOf(getString(R.string.kx11_hud_display_3), getString(R.string.kx11_hud_display_1)),
-            displays.indexOf(Kx11DimSettings.hudMapDisplayId(this)), reconnects = false, wrapLabel = true) { index ->
-            Kx11DimSettings.setHudMapDisplayId(this, displays[index])
-            Kx11HudMapOverlay.applyMode(this, mode)
-            markReconnectNeeded()
-        }
-        val scales = Kx11DimSettings.hudMapScalePercents
-        choice(card, getString(R.string.kx11_hud_scale_title),
-            scales.map { getString(R.string.kx11_hud_scale_value, it) },
-            scales.indexOf(Kx11DimSettings.hudMapScalePercent(this)), reconnects = false, wrapLabel = true) { index ->
-            Kx11DimSettings.setHudMapScalePercent(this, scales[index])
-        }
-        val positions = Kx11HudMapGravity.entries
-        choice(card, getString(R.string.kx11_hud_position_title), positions.map {
-            getString(when (it) {
-                Kx11HudMapGravity.CENTER -> R.string.kx11_hud_position_center
-                Kx11HudMapGravity.LEFT -> R.string.kx11_hud_position_left
-                Kx11HudMapGravity.RIGHT -> R.string.kx11_hud_position_right
-                Kx11HudMapGravity.BOTTOM -> R.string.kx11_hud_position_bottom
-            })
-        }, Kx11DimSettings.hudMapGravity(this).ordinal, reconnects = false, wrapLabel = true) { index ->
-            Kx11DimSettings.setHudMapGravity(this, positions[index])
-        }
-        toggle(card, getString(R.string.kx11_hud_telemetry_title), getString(R.string.kx11_hud_telemetry_description),
-            Kx11DimSettings.hudOverlayTelemetryEnabled(this)) { enabled ->
-            Kx11DimSettings.setHudOverlayTelemetryEnabled(this, enabled)
+    private fun kx11HudControls(card: LinearLayout) {
+        toggle(
+            card,
+            getString(R.string.kx11_dim_navi_hud_title),
+            getString(R.string.kx11_dim_navi_hud_description),
+            Kx11DimSettings.naviHudEnabled(this),
+        ) { enabled ->
+            Kx11HudMapOverlay.applyMode(this, if (enabled) Kx11HudMode.OEM_DIM else Kx11HudMode.OFF)
         }
     }
 

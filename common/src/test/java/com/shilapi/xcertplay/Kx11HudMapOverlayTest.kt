@@ -165,20 +165,17 @@ class Kx11HudMapOverlayTest {
                     .invoke(activity) as LinearLayout
                 card.layoutDirection = config.layoutDirection
                 DiPlayActivity::class.java.getDeclaredMethod(
-                    "kx11HudControls", LinearLayout::class.java, Kx11HudMode::class.java,
-                ).apply { isAccessible = true }.invoke(activity, card, Kx11HudMode.MAP_OVERLAY)
+                    "kx11HudControls", LinearLayout::class.java,
+                ).apply { isAccessible = true }.invoke(activity, card)
                 val width = (widthDp * activity.resources.displayMetrics.density).toInt()
                 card.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
                 card.layout(0, 0, width, card.measuredHeight)
                 val choices = (0 until card.childCount).map(card::getChildAt).filterIsInstance<Button>()
-                assertEquals(4, choices.size)
+                assertEquals(0, choices.size)
+                assertEquals(1, card.childCount)
                 val direction = if (name.endsWith("-rtl")) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-                for (choice in choices) {
-                    assertEquals(direction, choice.layoutDirection)
-                    assertTrue(choice.text.toString(),
-                        choice.layout.height <= choice.height - choice.compoundPaddingTop - choice.compoundPaddingBottom)
-                }
+                assertEquals(direction, card.getChildAt(0).layoutDirection)
                 val bitmap = Bitmap.createBitmap(width, card.measuredHeight, Bitmap.Config.ARGB_8888)
                 try {
                     card.draw(Canvas(bitmap))
