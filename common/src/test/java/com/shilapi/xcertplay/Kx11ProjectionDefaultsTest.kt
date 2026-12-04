@@ -79,6 +79,46 @@ class Kx11ProjectionDefaultsTest {
     }
 
     @Test
+    fun upgradesLegacyWirelessBuffersOnceAndPreservesTheInheritedWiredDelay() {
+        val airplay = app.getSharedPreferences("xcertplay_airplay", Context.MODE_PRIVATE)
+        migrations().edit().putBoolean("kx11_hud_reset_v2", true)
+            .putBoolean("kx11_cluster_bandwidth_v1", true)
+            .putBoolean("kx11_minimal_stable_v1", true).commit()
+
+        for (legacyMillis in listOf(300, 500)) {
+            airplay.edit().clear().putInt("media_buffer_ms", legacyMillis).commit()
+            migrations().edit().remove("kx11_audio_buffer_1000_v1").commit()
+
+            assertTrue(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+            assertTrue(migrations().getBoolean("kx11_audio_buffer_1000_v1", false))
+            assertEquals(1000, AirPlayPersistence.loadMediaBufferMillis(app, wireless = true))
+            assertEquals(legacyMillis, AirPlayPersistence.loadMediaBufferMillis(app, wireless = false))
+
+            for (chosenMillis in listOf(500, 300)) {
+                AirPlayPersistence.saveMediaBufferMillis(app, wireless = true, millis = chosenMillis)
+                assertFalse(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+                assertEquals(chosenMillis, AirPlayPersistence.loadMediaBufferMillis(app, wireless = true))
+                assertEquals(legacyMillis, AirPlayPersistence.loadMediaBufferMillis(app, wireless = false))
+            }
+        }
+    }
+
+    @Test
+    fun audioBufferUpgradeOnlyRunsOnKx11AndPreservesExplicitWiredDelay() {
+        AirPlayPersistence.saveMediaBufferMillis(app, wireless = false, millis = 50)
+        AirPlayPersistence.saveMediaBufferMillis(app, wireless = true, millis = 500)
+
+        assertFalse(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "CS11_A4"))
+        assertFalse(migrations().getBoolean("kx11_audio_buffer_1000_v1", false))
+        assertEquals(500, AirPlayPersistence.loadMediaBufferMillis(app, wireless = true))
+        assertEquals(50, AirPlayPersistence.loadMediaBufferMillis(app, wireless = false))
+
+        assertTrue(Kx11ProjectionDefaults.applyOnceIfNeeded(app, model = "KX11_A2"))
+        assertEquals(1000, AirPlayPersistence.loadMediaBufferMillis(app, wireless = true))
+        assertEquals(50, AirPlayPersistence.loadMediaBufferMillis(app, wireless = false))
+    }
+
+    @Test
     fun clearsResidualClusterStreamAfterHudMigrationAndPreservesLaterOptIn() {
         migrations().edit().putBoolean("kx11_hud_reset_v2", true).commit()
         AirPlayPersistence.saveGeelyHudEnabled(app, true)

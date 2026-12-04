@@ -719,8 +719,9 @@ object AirPlayPersistence {
     /** Music buffer for the session's transport. Wireless and wired USB have separate settings. */
     fun loadMediaBufferMillis(context: Context, wireless: Boolean): Int {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        // Cover the 394 ms iPhone audio burst interval observed on KX11_A2.
-        if (wireless && Kx11ClusterDisplay.supported() && !prefs.contains(KEY_MEDIA_BUFFER_MS)) return 500
+        if (wireless && Kx11ClusterDisplay.supported() && !prefs.contains(KEY_MEDIA_BUFFER_MS)) {
+            return com.shilapi.xcertplay.media.MediaAudioBuffer.MOST_STABLE_MILLIS
+        }
         val shared = prefs.getInt(KEY_MEDIA_BUFFER_MS, com.shilapi.xcertplay.media.MediaAudioBuffer.DEFAULT_MILLIS)
         return if (wireless) {
             com.shilapi.xcertplay.media.MediaAudioBuffer.sanitizeWireless(shared)

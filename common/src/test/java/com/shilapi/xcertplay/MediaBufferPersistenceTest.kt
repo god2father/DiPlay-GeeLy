@@ -30,12 +30,13 @@ class MediaBufferPersistenceTest {
         val originalModel = Build.MODEL
         try {
             ReflectionHelpers.setStaticField(Build::class.java, "MODEL", "KX11_A2")
-            assertEquals(500, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
+            assertEquals(1000, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
             assertEquals(300, AirPlayPersistence.loadMediaBufferMillis(context, wireless = false))
 
             for (saved in listOf(300, 500, 1000)) {
                 AirPlayPersistence.saveMediaBufferMillis(context, wireless = true, millis = saved)
                 assertEquals(saved, AirPlayPersistence.loadMediaBufferMillis(context, wireless = true))
+                assertEquals(300, AirPlayPersistence.loadMediaBufferMillis(context, wireless = false))
             }
         } finally {
             ReflectionHelpers.setStaticField(Build::class.java, "MODEL", originalModel)
